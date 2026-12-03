@@ -158,7 +158,7 @@ def test_queries_are_quoted_and_windowed():
     case = {"programme": "0104.C-0803(A)", "night": dt.date(2020, 3, 20)}
     q = vf.calibrated_query(case)
     assert "proposal_id='0104.C-0803(A)'" in q and "dataproduct_subtype='calibrated'" in q
-    lo = (dt.date(2020, 3, 20) - dt.date(1858, 11, 17)).days + 0.8
+    lo = (dt.date(2020, 3, 20) - dt.date(1858, 11, 17)).days + 0.5
     assert f"t_min > {lo}" in q
     assert vf.sql_quote("a'b") == "'a''b'"
     assert "LIKE 'ivo://eso.org/origfile?STEM%'" in vf.stems_query(["STEM"])
@@ -607,7 +607,7 @@ def test_fetch_cache_hit_needs_size_and_header_as_check_does(tmp_path, monkeypat
     assert _fetch(tmp_path) == 0
     # The cached file is the pinned bytes, but the manifest's header facts say otherwise.
     m = vf.read_manifest(tmp_path / "m.json")
-    next(f for f in m["files"] if f["id"] == "ADP.SCI")["headers"]["resolution"] = "HIGH"
+    next(f for f in m["files"] if f["id"] == "ADP.SCI")["headers"]["object"] = "OTHER"
     vf.write_manifest(m, tmp_path / "m.json")
     cache = tmp_path / "cache"
     assert vf.main(["check", "--manifest", str(tmp_path / "m.json"), "--cache", str(cache)]) == 1
@@ -725,6 +725,65 @@ def test_query_time_is_optional_and_checked():
         assert "query_time" in " ".join(vf.manifest_problems(m))
 
 
+def test_night_window_is_the_package_convention():
+    from virgil_vlti import products
+
+    assert vf.NIGHT_START == products.NIGHT_BOUNDARY_UT_HOURS / 24
+    assert vf.NIGHT_END == vf.NIGHT_START + 1
+
+
+def test_a_product_matched_by_two_stem_batches_is_not_a_duplicate():
+    fake = FakeArchive()
+    original = fake.tap
+
+    def tap(adql):
+        rows = original(adql)
+        return rows + rows if "obs_creator_did LIKE" in adql else rows  # every batch repeats
+
+    _, files = vf.resolve_case(CASE, NOW, tap=tap, header_reader=fake.header, log=lambda *_: None)
+    assert len(files) == 4
+
+
+def test_resolve_carries_a_pin_only_for_unchanged_header_facts():
+    new = [
+        {"id": "ADP.A", "headers": {"x": 1}},
+        {"id": "ADP.B", "headers": {"x": 2}},
+        {"id": "ADP.C", "headers": {"x": 3}},
+    ]
+    old = {"files": [
+        {"id": "ADP.A", "headers": {"x": 1}, "sha256": "a" * 64, "size": 5},
+        {"id": "ADP.B", "headers": {"x": 1}, "sha256": "b" * 64, "size": 6},
+    ]}  # fmt: skip
+    vf._carry_pins(new, old)
+    assert [(f["sha256"], f["size"]) for f in new] == [("a" * 64, 5), (None, None), (None, None)]
+
+
+def test_fetch_never_pins_an_embargoed_file_found_in_the_cache(tmp_path, monkeypatch):
+    m = fake_manifest()
+    for f in m["files"]:
+        f["public"] = f["id"] not in ("ADP.C1", "ADP.CAL")
+    vf.write_manifest(m, tmp_path / "m.json")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    fits.HDUList([fits.PrimaryHDU(header=FakeArchive().headers["ADP.C1"])]).writeto(
+        cache / vf.safe_name("ADP.C1")
+    )
+    monkeypatch.setattr(vf, "download", _fits_download())
+    assert _fetch(tmp_path) == 1
+    pinned = {f["id"]: f for f in vf.read_manifest(tmp_path / "m.json")["files"]}
+    assert pinned["ADP.C1"]["sha256"] is None
+
+
+def test_manifest_problems_checks_mode_mismatch_against_the_headers_and_malformed_pairs():
+    m = fake_manifest()
+    pair = m["cases"]["synth"]["pairs"][0]
+    pair["mode_mismatch"] = ["sc_dit_s"]  # the synthetic headers all match
+    assert "differs from the headers" in " ".join(vf.manifest_problems(m))
+    m = fake_manifest()
+    del m["cases"]["synth"]["pairs"][0]["calibrators"]
+    assert "needs calibrated" in " ".join(vf.manifest_problems(m))  # a problem, not a KeyError
+
+
 def test_manifest_problems_rejects_inconsistent_pairs():
     def problems(mutate):
         m = fake_manifest()
@@ -795,6 +854,16 @@ def test_committed_manifest_is_valid_and_matches_cases():
             assert m["cases"][cid]["night"] == str(c["night"])
             if "calibrators" in c:
                 assert sorted(m["cases"][cid]["calibrator_names"]) == sorted(c["calibrators"])
+
+
+def test_committed_manifest_pins_every_file_of_a_verified_case():
+    """A manifest committed after ``resolve`` but before ``fetch`` would leave files unpinned."""
+    m = _committed()
+    verified = {c["id"] for c in vf.load_cases() if c["status"] == "verified"}
+    files = {f["id"]: f for f in m["files"]}
+    for cid in verified:
+        for dp in vf._ids_of_record(m["cases"][cid]):
+            assert files[dp]["sha256"] and files[dp]["size"], f"{cid}: {dp} is not pinned"
 
 
 def test_committed_manifest_records_only_public_products():

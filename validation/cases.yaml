@@ -4,8 +4,9 @@ schema: virgil-vlti-validation/cases/1
 # calibrator products. `fetch.py resolve` checks every field below against the product
 # headers and the archive, and stops on a disagreement.
 #
-#   night            Paranal local evening date (observations start 0.8 to 1.5 d after
-#                    00:00 UT on this date; most are after midnight UT).
+#   night            Paranal local evening date (the night runs from 12:00 UT on this
+#                    date to 12:00 UT the next day, as in virgil_vlti.products; most
+#                    exposures are after midnight UT).
 #   science_targets  ObsCore `target_name` values of the ESO-calibrated products to use.
 #   field            single or dual-field mode (header INSMODE / PRO CATG).
 #   polarisation     combined or split (header ESO INS POLA MODE).
@@ -54,6 +55,8 @@ cases:
     binary: false
     status: verified
 
+  # c04: the science integration time is 0.3 s but the calibrators' are 3.0 s, in all six
+  # products (sc_dit_s in mode_mismatch): another forced (force-calib=true) calibration.
   - id: c04-alf-sco
     programme: 111.24K0.002
     night: 2023-06-19

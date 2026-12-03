@@ -52,8 +52,9 @@ RESOLUTIONS = ("LOW", "MEDIUM", "HIGH")
 ARRAYS = ("AT", "UT")
 ROLES = ("calibrated", "science", "calibrator")
 
-# Paranal local night D (evening date) holds observations starting between D+0.8 and D+1.5 d UT.
-NIGHT_START, NIGHT_END = 0.8, 1.5
+# Paranal local night D (evening date) holds observations starting between D+0.5 and D+1.5 d UT
+# (noon to noon UT: the convention of virgil_vlti.products.NIGHT_BOUNDARY_UT_HOURS).
+NIGHT_START, NIGHT_END = 0.5, 1.5
 
 
 class ValidationError(RuntimeError):
@@ -456,6 +457,7 @@ def _match_stem(rows: list[dict], stem: str) -> dict:
     return hits[0]
 
 
+PAIR_KEYS = ("calibrated", "science", "calibrators")
 MODE_KEYS = ("field", "polarisation", "resolution", "ft_polarisation", "sc_dit_s", "ft_dit_s")
 
 
@@ -508,7 +510,12 @@ def resolve_case(
             }
         )
     stems = {s for p in pairs for s in p["_sci"] + p["_cal"]}
-    uncal = [r for batch in chunks(sorted(stems), 5) for r in tap(stems_query(batch))]
+    # A product can match two batches' LIKE patterns (``_`` is a wildcard): keep one row each.
+    uncal = list(
+        {
+            r["dp_id"]: r for batch in chunks(sorted(stems), 5) for r in tap(stems_query(batch))
+        }.values()
+    )
     for pair in pairs:
         pair["science"], pair["calibrators"] = [], []
         for stem in pair.pop("_sci"):
@@ -611,8 +618,9 @@ def _carry_pins(new_files: list[dict], old: dict) -> None:
     pinned = {f["id"]: f for f in old.get("files", [])}
     for f in new_files:
         prev = pinned.get(f["id"])
-        f["sha256"] = prev.get("sha256") if prev else None
-        f["size"] = prev.get("size") if prev else None
+        same = prev is not None and prev.get("headers") == f["headers"]
+        f["sha256"] = prev.get("sha256") if same else None  # new facts: pin again after a fetch
+        f["size"] = prev.get("size") if same else None
 
 
 def _ids_of_record(record: dict) -> set[str]:
@@ -733,35 +741,46 @@ def manifest_problems(m: dict) -> list[str]:
             p.append(f"{fid}: sha256 is not 64 lower-case hex digits")
         if size is not None and (not isinstance(size, int) or isinstance(size, bool) or size <= 0):
             p.append(f"{fid}: size must be a positive integer")
+    by_id = {f["id"]: f for f in m["files"] if isinstance(f, dict) and "id" in f}
     for cid, c in m["cases"].items():
         for pair in c.get("pairs", []):
-            if not pair.get("science") or not pair.get("calibrators"):
-                p.append(f"case {cid}: pair {pair.get('calibrated')} needs science and calibrators")
-            by_id = {f["id"]: f for f in m["files"]}
-            expected = (
-                [(pair["calibrated"], "calibrated")]
-                + [(i, "science") for i in pair.get("science", [])]
-                + [(i, "calibrator") for i in pair.get("calibrators", [])]
-            )
-            for dp, role in expected:
-                if dp in by_id and by_id[dp]["role"] != role:
-                    p.append(
-                        f"case {cid}: {dp} is listed as {role} but its role is {by_id[dp]['role']}"
-                    )
-            cal = by_id.get(pair["calibrated"])
-            if (
-                cal
-                and cal.get("public")
-                and not all(by_id[i].get("public") for i, _ in expected if i in by_id)
-            ):
-                p.append(f"case {cid}: {pair['calibrated']} is public but an input is not")
-            mm = pair.get("mode_mismatch", [])
-            if not isinstance(mm, list) or not set(mm) <= set(MODE_KEYS):
-                p.append(f"case {cid}: bad mode_mismatch {mm!r}")
-            for dp in [pair["calibrated"], *pair["science"], *pair["calibrators"]]:
-                if dp not in ids:
-                    p.append(f"case {cid}: {dp} is not in files")
+            p += _pair_problems(cid, pair, by_id)
     return p
+
+
+def _pair_problems(cid: str, pair: dict, by_id: dict[str, dict]) -> list[str]:
+    """Problems in one case pair: structure, roles, release status and the recorded mismatch."""
+    where = f"case {cid}: pair {pair.get('calibrated')!r}"
+    if not all(isinstance(pair.get(k), str if k == "calibrated" else list) for k in PAIR_KEYS):
+        return [f"{where}: needs calibrated (str), science and calibrators (lists)"]
+    if not pair["science"] or not pair["calibrators"]:
+        return [f"{where}: needs science and calibrators"]
+    expected = (
+        [(pair["calibrated"], "calibrated")]
+        + [(i, "science") for i in pair["science"]]
+        + [(i, "calibrator") for i in pair["calibrators"]]
+    )
+    out = [f"{where}: {dp} is not in files" for dp, _ in expected if dp not in by_id]
+    if out:
+        return out
+    for dp, role in expected:
+        if by_id[dp].get("role") != role:
+            out.append(f"{where}: {dp} is listed as {role} but its role is {by_id[dp].get('role')}")
+    if by_id[pair["calibrated"]].get("public") and not all(
+        by_id[i].get("public") for i, _ in expected
+    ):
+        out.append(f"{where}: public but an input is not")
+    mm = pair.get("mode_mismatch")
+    if not isinstance(mm, list) or not set(mm) <= set(MODE_KEYS):
+        out.append(f"{where}: bad mode_mismatch {mm!r}")
+    elif not out:
+        try:
+            facts = {i: by_id[i]["headers"] for i, _ in expected}
+            if mm != mode_mismatch(pair["science"], pair["calibrators"], facts):
+                out.append(f"{where}: mode_mismatch {mm} differs from the headers' setup")
+        except KeyError as e:
+            out.append(f"{where}: header facts lack {e}")
+    return out
 
 
 def select(manifest: dict, case_ids: list[str] | None) -> list[dict]:
@@ -850,6 +869,10 @@ def cmd_fetch(args) -> int:
     try:
         for f in select(manifest, args.case):
             dest = cache / safe_name(f["id"])
+            if not f["public"]:  # never pin, or download, what is still embargoed
+                print(f"skip {f['id']}: not public", file=sys.stderr)
+                failures += 1
+                continue
             if dest.exists():
                 sha, size = sha256_file(dest)
                 if f["sha256"] is not None and (sha, size) == (f["sha256"], f["size"]):
@@ -868,10 +891,6 @@ def cmd_fetch(args) -> int:
                 else:
                     print(f"{f['id']}: cached file does not match the pinned sha256; refetching")
                     dest.unlink()
-            if not f["public"]:
-                print(f"skip {f['id']}: not public", file=sys.stderr)
-                failures += 1
-                continue
             print(f"fetch {f['id']} ({f['original_name']})")
             try:
                 sha, size = download(f["id"], dest)
