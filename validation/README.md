@@ -16,7 +16,9 @@ The reference is **ESO's own calibrated archive product** for each science expos
 | `science` | uncalibrated | the same exposure before calibration: our input |
 | `calibrator` | uncalibrated | each calibrator exposure the ESO recipe used: our input |
 
-The calibrators of each pair are the ones named in the `ESO PRO RECi RAWj` and `CALj` cards of the `gravity_viscal` recipe in the calibrated file's header, not a guess from the night's other exposures. The recipe parameters (`ESO PRO RECi PARAMj` name and value), the pipeline version (`ESO PRO RECi PIPE ID`), the calibrator diameters ESO used (`ESO QC TF CAL_* DIAM*`), the resolution, polarisation, field mode and stations are copied from the headers into the manifest, so a later comparison can run with the same settings.
+The calibrators of each pair are the ones named in the `ESO PRO RECi RAWj` and `CALj` cards of the `gravity_viscal` recipe in the calibrated file's header, not a guess from the night's other exposures. The recipe parameters (`ESO PRO RECi PARAMj` name and value), the pipeline version (`ESO PRO RECi PIPE ID`), the resolution, polarisation, field mode, setup (the detector integration times and fringe-tracker polarisation mode that `gravity_viscal` matches calibrators on) and stations are copied from the headers into the manifest, so a later comparison can run with the same settings.
+
+**Calibrator diameters:** the diameters ESO used for the calibrators are the `ESO QC TF CAL_SC DIAM` and `CAL_FT DIAM` cards (with `ESO QC TF CAL_SC DIAM ERR`) of each `calibrator` file, where their `SOURCE` is `CAT` (a catalogue lookup). Read them only from `calibrator` files. The same cards on `science` and `calibrated` files have `SOURCE` `HDR`: they are the **science target's own** diameter from the observation header (`ESO INS SOBJ DIAMETER`), identical on the two files, and are not a calibrator diameter; using them would divide by the target's disk instead.
 
 A product counts as public when the release date of **every raw frame behind it**, from `dbo.raw`, is on or before the query date. The `obs_release_date` of `ivoa.ObsCore` is stored alongside (as `obs_release_delta_s`, its difference from the raw date in seconds) but is not relied on.
 
@@ -64,7 +66,9 @@ Per file: `id` (archive identifier), `original_name`, `role`, `size`, `sha256`, 
 
 ## A pair is not always like for like
 
-ESO ran `gravity_viscal` with `force-calib=true` on every product, which lets it calibrate science taken in one mode with a calibrator taken in another. For each pair the manifest lists in `mode_mismatch` the keys (`field`, `polarisation`, `resolution`) on which a calibrator differs from the science exposure; it is empty when they all match. In this set it is not empty for **both** products of `c07-twa-5a`: the science is dual-field, and the calibrators ESO used were observed in single-field mode. So `c07` tests our reproduction of ESO's forced calibration, not a matched dual-field calibration, and a comparison there must apply the same forced pairing. There is no case here in which a dual-field calibrator calibrates dual-field AT science; that needs another night.
+ESO ran `gravity_viscal` with `force-calib=true` on every product, which lets it calibrate science with a calibrator taken in a different setup. For each pair the manifest lists in `mode_mismatch` the keys on which at least one calibrator differs from the science exposure: `field`, `polarisation`, `resolution`, `ft_polarisation`, `sc_dit_s` and `ft_dit_s` (the last four are, with the resolution and polarisation, the setup `gravity_viscal` matches on). It is empty when they all match. Most cases have mismatches, almost all in the detector integration times: of the 64 products, only c05, c06, c08, c09 and 3 of the 22 in c03 and 2 of the 7 in c01 match completely. So most pairs here are tests of our reproduction of ESO's forced calibration, not like-for-like ones, and a comparison must apply the same pairing as ESO did.
+
+The one mismatch in field mode is `c07-twa-5a`: the science is dual-field, and in both products ESO used one dual-field calibrator and one single-field calibrator, the latter with a 0.3 s rather than 30 s science integration time. No case here has dual-field calibrators only on dual-field AT science.
 
 ## What comes next
 

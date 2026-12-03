@@ -330,14 +330,14 @@ def fake_manifest(cache: Path | None = None) -> dict:
 
 
 def test_mode_mismatch_names_the_keys_that_differ():
-    sci = {"field": "dual", "polarisation": "combined", "resolution": "LOW"}
-    same = dict(sci)
+    base = dict.fromkeys(vf.MODE_KEYS, 1)
+    sci = {**base, "field": "dual", "polarisation": "combined", "resolution": "LOW"}
     single = {**sci, "field": "single"}
-    split_med = {**sci, "polarisation": "split", "resolution": "MEDIUM"}
-    facts = {"s": sci, "a": same, "b": single, "c": split_med}
+    other = {**sci, "polarisation": "split", "resolution": "MEDIUM", "sc_dit_s": 3.0}
+    facts = {"s": sci, "a": dict(sci), "b": single, "c": other}
     assert vf.mode_mismatch(["s"], ["a"], facts) == []
     assert vf.mode_mismatch(["s"], ["a", "b"], facts) == ["field"]
-    assert vf.mode_mismatch(["s"], ["c"], facts) == ["polarisation", "resolution"]
+    assert vf.mode_mismatch(["s"], ["c"], facts) == ["polarisation", "resolution", "sc_dit_s"]
 
 
 def test_resolve_records_mode_mismatch_per_pair():
@@ -359,9 +359,14 @@ def test_manifest_rejects_a_bad_mode_mismatch():
 
 def test_committed_manifest_flags_the_forced_dual_field_case():
     m = _committed()
-    flagged = {cid for cid, c in m["cases"].items() for p in c["pairs"] if p["mode_mismatch"]}
-    assert flagged == {"c07-twa-5a"}
-    assert all(p["mode_mismatch"] == ["field"] for p in m["cases"]["c07-twa-5a"]["pairs"])
+    field = {
+        cid for cid, c in m["cases"].items() for p in c["pairs"] if "field" in p["mode_mismatch"]
+    }
+    assert field == {"c07-twa-5a"}
+    files = {f["id"]: f for f in m["files"]}
+    for pair in m["cases"]["c07-twa-5a"]["pairs"]:
+        assert "field" in pair["mode_mismatch"]
+        assert {files[c]["headers"]["field"] for c in pair["calibrators"]} == {"single", "dual"}
 
 
 def test_fake_manifest_is_valid():
@@ -579,14 +584,171 @@ def test_fetch_survives_a_broken_stream_and_keeps_earlier_pins(tmp_path, monkeyp
 
 def test_fetch_skips_embargoed_files(tmp_path, monkeypatch):
     m = fake_manifest()
-    m["files"][0]["public"] = False
+    for f in m["files"]:
+        f["public"] = f["id"] not in (
+            "ADP.C1",
+            "ADP.CAL",
+        )  # a calibrated product follows its inputs
     vf.write_manifest(m, tmp_path / "m.json")
-    monkeypatch.setattr(
-        vf, "download", lambda dp_id, dest: (dest.write_bytes(b"x"), ("0" * 64, 1))[1]
+    monkeypatch.setattr(vf, "download", _fits_download())
+    assert _fetch(tmp_path) == 1
+    cache = tmp_path / "cache"
+    assert not (cache / vf.safe_name("ADP.C1")).exists()
+    assert not (cache / vf.safe_name("ADP.CAL")).exists()
+    assert (cache / vf.safe_name("ADP.SCI")).exists()
+
+
+def test_fetch_cache_hit_needs_size_and_header_as_check_does(tmp_path, monkeypatch):
+    vf.write_manifest(fake_manifest(), tmp_path / "m.json")
+    monkeypatch.setattr(vf, "download", _fits_download())
+    assert _fetch(tmp_path) == 0
+    # The cached file is the pinned bytes, but the manifest's header facts say otherwise.
+    m = vf.read_manifest(tmp_path / "m.json")
+    next(f for f in m["files"] if f["id"] == "ADP.SCI")["headers"]["resolution"] = "HIGH"
+    vf.write_manifest(m, tmp_path / "m.json")
+    cache = tmp_path / "cache"
+    assert vf.main(["check", "--manifest", str(tmp_path / "m.json"), "--cache", str(cache)]) == 1
+    assert (
+        _fetch(tmp_path) == 1
+    )  # fetch no longer says "have": it sets the file aside and refetches
+    assert (cache / (vf.safe_name("ADP.SCI") + ".mismatch")).exists()
+
+
+def test_field_of_does_not_assume_single():
+    h = fits.Header()
+    assert vf.field_of(h) is None
+    assert vf.parse_header_facts(h)["field"] is None
+    h["INSMODE"] = "DUAL,LOW,COMBINED,COMBINED"
+    assert vf.field_of(h) == "dual"
+    h2 = fits.Header()
+    h2["HIERARCH ESO PRO CATG"] = "SINGLE_SCI_VIS_CALIBRATED"
+    assert vf.field_of(h2) == "single"
+    h3 = fits.Header()
+    h3["HIERARCH ESO QC FIELD MODE"] = "DUAL"
+    assert vf.field_of(h3) == "dual"
+
+
+def test_header_facts_record_the_calibrator_matching_setup():
+    h = make_header()
+    h["HIERARCH ESO FT POLA MODE"] = "COMBINED"
+    h["HIERARCH ESO DET2 SEQ1 DIT"] = 0.3
+    h["HIERARCH ESO DET3 SEQ1 DIT"] = 0.003
+    facts = vf.parse_header_facts(h)
+    assert (facts["ft_polarisation"], facts["sc_dit_s"], facts["ft_dit_s"]) == (
+        "COMBINED",
+        0.3,
+        0.003,
     )
-    assert vf.main(["fetch", "--manifest", str(tmp_path / "m.json"),
-                    "--cache", str(tmp_path / "cache")]) == 1  # fmt: skip
-    assert not (tmp_path / "cache" / vf.safe_name(m["files"][0]["id"])).exists()
+
+
+def test_a_science_target_with_no_calibrated_product_is_refused():
+    case = {**CASE, "science_targets": ["SYNTH", "TYPO"]}
+    fake = FakeArchive()
+    with pytest.raises(vf.ValidationError, match="TYPO"):
+        vf.resolve_case(case, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header,
+                        log=lambda *_: None)  # fmt: skip
+
+
+def test_declared_calibrators_must_match_those_eso_used():
+    fake = FakeArchive()
+    args = {"tap": fake.tap, "header_reader": fake.header, "log": lambda *_: None}
+    record, _ = vf.resolve_case(
+        {**CASE, "calibrators": ["CALTWO", "CALONE"]}, dt.date(2026, 12, 3), **args
+    )
+    assert record["calibrator_names"] == ["CALONE", "CALTWO"]
+    with pytest.raises(vf.ValidationError, match="calibrators"):
+        vf.resolve_case({**CASE, "calibrators": ["CALONE"]}, dt.date(2026, 12, 3), **args)
+
+
+def test_case_problems_check_calibrators_and_binary():
+    ok = {**CASE, "calibrators": ["A"], "binary": True}
+    assert vf.case_problems(ok) == []
+    assert any("calibrators" in p for p in vf.case_problems({**ok, "calibrators": []}))
+    assert any("calibrators" in p for p in vf.case_problems({**ok, "calibrators": "A"}))
+    assert any("binary" in p for p in vf.case_problems({**ok, "binary": "yes"}))
+
+
+def test_stem_match_needs_a_boundary_and_roles_must_not_collide():
+    row = _row("ADP.X", "uncalibrated", "T", "GR_SCVS_1_2020-01-01T01:00:00.000_A1234")
+    assert vf._match_stem([row], "GR_SCVS_1_2020-01-01T01:00:00.000_A1234")["dp_id"] == "ADP.X"
+    longer = _row("ADP.Y", "uncalibrated", "T", "GR_SCVS_1_2020-01-01T01:00:00.0001_A1234")
+    with pytest.raises(vf.ValidationError):
+        vf._match_stem([longer], "GR_SCVS_1_2020-01-01T01:00:00.000")  # prefix, not a stem
+    files = {}
+    vf._add_file(files, row, "science")
+    vf._add_file(files, row, "science")  # the same role again is fine
+    with pytest.raises(vf.ValidationError, match="both"):
+        vf._add_file(files, row, "calibrator")
+
+
+def test_calibrated_product_is_dated_by_its_calibrators_too():
+    fake = FakeArchive()
+    late = "2030-01-01T00:00:00Z"
+    original = fake.tap
+
+    def tap(adql):
+        rows = original(adql)
+        if "FROM dbo.raw" in adql:
+            for r in rows:
+                if r["dp_id"] == "GRAVI.2020-01-01T01:30:00.000":  # raw frame of calibrator 2
+                    r["release_date"] = late
+        return rows
+
+    record, files = vf.resolve_case(CASE, dt.date(2026, 12, 3), tap=tap, header_reader=fake.header,
+                                    log=lambda *_: None)  # fmt: skip
+    by_id = {f["id"]: f for f in files}
+    assert by_id["ADP.C2"]["public"] is False
+    assert by_id["ADP.CAL"]["public"] is False  # it used that calibrator
+    assert by_id["ADP.CAL"]["release_date"] == late
+    assert by_id["ADP.SCI"]["public"] is True
+
+
+def test_manifest_problems_rejects_inconsistent_pairs():
+    def problems(mutate):
+        m = fake_manifest()
+        mutate(m)
+        return " ".join(vf.manifest_problems(m))
+
+    pair = lambda m: m["cases"]["synth"]["pairs"][0]  # noqa: E731
+    byid = lambda m, i: next(f for f in m["files"] if f["id"] == i)  # noqa: E731
+    assert "positive integer" in problems(
+        lambda m: byid(m, "ADP.C1").update(sha256="0" * 64, size=True)
+    )
+    assert "needs science and calibrators" in problems(lambda m: pair(m).update(calibrators=[]))
+    assert "role is" in problems(lambda m: byid(m, "ADP.C1").update(role="science"))
+    assert "an input is not" in problems(lambda m: byid(m, "ADP.C1").update(public=False))
+
+
+def _resolve_args(tmp_path, tap_url=None):
+    import argparse
+
+    return argparse.Namespace(cases=VALIDATION / "cases.yaml", case=["c07-twa-5a"], tap_url=tap_url,
+                              manifest=tmp_path / "m.json")  # fmt: skip
+
+
+def test_resolve_records_the_tap_url_actually_used(tmp_path, monkeypatch):
+    fake, real = FakeArchive(), vf.resolve_case
+    monkeypatch.setattr(
+        vf,
+        "resolve_case",
+        lambda case, today, tap: real(
+            CASE, today, tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+        ),
+    )
+    assert vf.cmd_resolve(_resolve_args(tmp_path, "https://tap.example/x/")) == 0
+    assert vf.read_manifest(tmp_path / "m.json")["tap_url"] == "https://tap.example/x"
+
+
+def test_resolve_does_not_overwrite_the_manifest_when_a_case_fails(tmp_path, monkeypatch):
+    vf.write_manifest(fake_manifest(), tmp_path / "m.json")
+    before = (tmp_path / "m.json").read_text()
+
+    def boom(case, today, tap):
+        raise vf.ValidationError("archive down")
+
+    monkeypatch.setattr(vf, "resolve_case", boom)
+    assert vf.cmd_resolve(_resolve_args(tmp_path)) == 1
+    assert (tmp_path / "m.json").read_text() == before
 
 
 # ----------------------------------------------------------------------- the committed files

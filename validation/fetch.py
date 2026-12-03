@@ -108,6 +108,14 @@ def case_problems(c: dict) -> list[str]:
         problems.append(f"night {c['night']!r} is not an ISO date")
     if not c["science_targets"] or not all(isinstance(t, str) for t in c["science_targets"]):
         problems.append("science_targets must be a non-empty list of strings")
+    if "calibrators" in c and (
+        not isinstance(c["calibrators"], list)
+        or not c["calibrators"]
+        or not all(isinstance(t, str) for t in c["calibrators"])
+    ):
+        problems.append("calibrators must be a non-empty list of strings")
+    if "binary" in c and not isinstance(c["binary"], bool):
+        problems.append("binary must be true or false")
     return problems
 
 
@@ -156,9 +164,14 @@ def sha256_file(path: Path) -> tuple[str, int]:
 # --------------------------------------------------------------------------- TAP
 
 
+def effective_tap_url(arg: str | None = None) -> str:
+    """The TAP service in use: the argument, else ``$VIRGIL_VLTI_VALIDATION_TAP_URL``, else ESO."""
+    return (arg or os.environ.get(TAP_ENV) or TAP_URL).rstrip("/")
+
+
 def tap_query(adql: str, tap_url: str | None = None, retries: int = 3) -> list[dict]:
     """Run a synchronous ADQL query and return the rows as dicts of strings."""
-    base = (tap_url or os.environ.get(TAP_ENV) or TAP_URL).rstrip("/")
+    base = effective_tap_url(tap_url)
     if not base.endswith("/sync"):
         base += "/sync"
     params = urllib.parse.urlencode(
@@ -318,6 +331,24 @@ DIAMETER_KEYS = (
 )
 
 
+def field_of(header) -> str | None:
+    """``single`` or ``dual`` from the header, or None when it records neither.
+
+    Reads ``ESO QC FIELD MODE``, then ``ESO PRO CATG`` and ``INSMODE``; a header that names no
+    mode is not assumed to be single-field.
+    """
+    candidates = (
+        str(header.get("ESO QC FIELD MODE", "")),
+        str(header.get("ESO PRO CATG", "")),
+        str(header.get("INSMODE", "")).split(",")[0],
+    )
+    for text in candidates:
+        for mode in ("SINGLE", "DUAL"):
+            if text.strip().upper().startswith(mode):
+                return mode.lower()
+    return None
+
+
 def parse_header_facts(header) -> dict:
     """The header facts the validation records for one product (JSON-serialisable)."""
     recipes = parse_recipes(header)
@@ -326,8 +357,6 @@ def parse_header_facts(header) -> dict:
     for key in header:
         if (key.startswith("ESO QC TF CAL_") and "DIAM" in key) or key in DIAMETER_KEYS:
             diam[key] = _scalar(header[key])
-    insmode = str(header.get("INSMODE", "")).upper()
-    pro_catg = str(header.get("ESO PRO CATG", "")).upper()
     return {
         "pro_catg": header.get("ESO PRO CATG"),
         "prodcatg": header.get("PRODCATG"),
@@ -340,10 +369,16 @@ def parse_header_facts(header) -> dict:
         "mjd_obs": header.get("MJD-OBS"),
         "telescope": header.get("TELESCOP"),
         "insmode": header.get("INSMODE"),
-        "field": "dual" if insmode.startswith("DUAL") or pro_catg.startswith("DUAL") else "single",
+        "field": field_of(header),
         "resolution": header.get("ESO INS SPEC RES"),
         "spec_res": header.get("SPEC_RES"),
         "polarisation": str(header.get("ESO INS POLA MODE", "")).lower() or None,
+        # The rest of the setup `gravity_viscal` matches calibrators on (gravi_calib_setupstring):
+        # the fringe-tracker polarisation mode and the two detector integration times.
+        "ft_polarisation": header.get("ESO FT POLA MODE"),
+        "sc_dit_s": header.get("ESO DET2 SEQ1 DIT"),
+        "ft_dit_s": header.get("ESO DET3 SEQ1 DIT"),
+        "sobj_xy_mas": [header.get("ESO INS SOBJ X"), header.get("ESO INS SOBJ Y")],
         "stations": [header.get(f"ESO ISS CONF STATION{i}") for i in range(1, 5)],
         "provenance": [header[k] for k in header if re.fullmatch(r"PROV\d+", k)],
         "diameter_cards": diam,
@@ -395,27 +430,44 @@ def _file_entry(row: dict, role: str) -> dict:
     }
 
 
+def _add_file(files: dict[str, dict], row: dict, role: str) -> None:
+    """Add a product under a role; refuse an identifier that would hold two roles."""
+    prev = files.get(row["dp_id"])
+    if prev is not None and prev["role"] != role:
+        raise ValidationError(f"{row['dp_id']} is both {prev['role']} and {role}")
+    files.setdefault(row["dp_id"], _file_entry(row, role))
+
+
+def _starts_with_stem(did: str, want: str) -> bool:
+    """``did`` begins with ``want`` and the stem ends there (end of name, ``_`` or ``.``)."""
+    return did.startswith(want) and (len(did) == len(want) or did[len(want)] in "_.")
+
+
 def _match_stem(rows: list[dict], stem: str) -> dict:
     want = ORIGFILE_PREFIX + stem
     hits = [
         r
         for r in rows
-        if r["obs_creator_did"].startswith(want) and r["dataproduct_subtype"] == "uncalibrated"
+        if r["dataproduct_subtype"] == "uncalibrated"
+        and _starts_with_stem(r["obs_creator_did"], want)
     ]
     if len(hits) != 1:
         raise ValidationError(f"{len(hits)} uncalibrated archive products match {stem!r}")
     return hits[0]
 
 
-MODE_KEYS = ("field", "polarisation", "resolution")
+MODE_KEYS = ("field", "polarisation", "resolution", "ft_polarisation", "sc_dit_s", "ft_dit_s")
 
 
 def mode_mismatch(science: list[str], calibrators: list[str], facts: dict[str, dict]) -> list[str]:
-    """Mode keys (field, polarisation, resolution) on which a calibrator differs from the science.
+    """Setup keys on which at least one calibrator differs from the science exposure.
 
-    ESO's ``gravity_viscal`` can be run with ``force-calib=true`` on a calibrator taken in another
-    mode, so a pair can be valid for ESO and still not be a like-for-like calibration. The
-    manifest records which keys differ so that a later comparison is told, not left to rediscover.
+    The keys are the field mode, the polarisation mode, the resolution, the fringe-tracker
+    polarisation mode and the two detector integration times: what ``gravity_viscal`` matches
+    calibrators on, except that field mode is compared as well. With ``force-calib=true`` ESO
+    calibrates with a calibrator taken in another setup, so a pair can be valid for ESO and still
+    not be a like-for-like calibration. The manifest records which keys differ so that a later
+    comparison is told, not left to rediscover.
     """
     return [
         key
@@ -433,13 +485,18 @@ def resolve_case(
     ]
     if not cal_rows:
         raise ValidationError("no calibrated archive products for the science targets that night")
+    unmatched = set(case["science_targets"]) - {r["target_name"] for r in cal_rows}
+    if unmatched:
+        raise ValidationError(
+            f"no calibrated archive product for science targets {sorted(unmatched)}"
+        )
     files: dict[str, dict] = {}
     facts: dict[str, dict] = {}
     pairs = []
     for row in cal_rows:
         log(f"  header {row['dp_id']} ({row['target_name']})")
         facts[row["dp_id"]] = parse_header_facts(header_reader(row["dp_id"]))
-        files[row["dp_id"]] = _file_entry(row, "calibrated")
+        _add_file(files, row, "calibrated")
         sci, cal = viscal_inputs(facts[row["dp_id"]])
         recipe = next(r for r in facts[row["dp_id"]]["recipes"] if r["id"] == "gravity_viscal")
         pairs.append(
@@ -456,11 +513,11 @@ def resolve_case(
         pair["science"], pair["calibrators"] = [], []
         for stem in pair.pop("_sci"):
             row = _match_stem(uncal, stem)
-            files.setdefault(row["dp_id"], _file_entry(row, "science"))
+            _add_file(files, row, "science")
             pair["science"].append(row["dp_id"])
         for stem in pair.pop("_cal"):
             row = _match_stem(uncal, stem)
-            files.setdefault(row["dp_id"], _file_entry(row, "calibrator"))
+            _add_file(files, row, "calibrator")
             pair["calibrators"].append(row["dp_id"])
     for dp_id, entry in files.items():
         if dp_id not in facts:
@@ -488,6 +545,7 @@ def resolve_case(
             (parse_time(entry["obs_release_date"]) - rel).total_seconds()
         )
         entry["headers"] = facts[dp_id]
+    _propagate_release(pairs, files, today)
     problems += check_case_facts(case, files)
     if problems:
         raise ValidationError("; ".join(problems))
@@ -505,7 +563,28 @@ def resolve_case(
             }
         ),
     }
+    if "calibrators" in case:
+        declared = sorted(" ".join(n.split()) for n in case["calibrators"])
+        if declared != record["calibrator_names"]:
+            raise ValidationError(
+                f"calibrators {declared} in the case differ from those ESO used: "
+                f"{record['calibrator_names']}"
+            )
     return record, sorted(files.values(), key=lambda e: e["id"])
+
+
+def _propagate_release(pairs: list[dict], files: dict[str, dict], today: dt.date) -> None:
+    """Date an ESO-calibrated product by every raw frame behind it.
+
+    Its own header names only the science exposure's raw frames; the calibrators' frames were
+    also used, so the product is public only when all of them are. ``release_date`` is the latest
+    of the product's own and its inputs'.
+    """
+    for pair in pairs:
+        entry = files[pair["calibrated"]]
+        inputs = [files[i] for i in [*pair["science"], *pair["calibrators"]]]
+        entry["release_date"] = max([entry["release_date"], *(e["release_date"] for e in inputs)])
+        entry["public"] = parse_time(entry["release_date"]).date() <= today
 
 
 def check_case_facts(case: dict, files: dict[str, dict]) -> list[str]:
@@ -570,11 +649,18 @@ def cmd_resolve(args) -> int:
         if nonpublic:
             print(f"  NOT PUBLIC yet: {nonpublic}", file=sys.stderr)
             failures += 1
+    if failures:
+        # A failed or embargoed case must not leave a manifest whose query date is newer than the
+        # records it sits on. Fix the cause (or restrict --case) and run it again.
+        print(
+            f"not writing {args.manifest}: {failures} case(s) failed or not public", file=sys.stderr
+        )
+        return 1
     live = set().union(*(_ids_of_record(r) for r in records.values())) if records else set()
     manifest = {
         "schema": SCHEMA,
         "query_date": today.isoformat(),
-        "tap_url": TAP_URL,
+        "tap_url": effective_tap_url(args.tap_url),
         "dataportal_url": DATAPORTAL_URL,
         "cases": dict(sorted(records.items())),
         "files": sorted((f for i, f in files.items() if i in live), key=lambda f: f["id"]),
@@ -635,10 +721,30 @@ def manifest_problems(m: dict) -> list[str]:
             p.append(f"{fid}: sha256 and size must be both set or both null")
         if sha is not None and not _SHA.fullmatch(sha):
             p.append(f"{fid}: sha256 is not 64 lower-case hex digits")
-        if size is not None and (not isinstance(size, int) or size <= 0):
+        if size is not None and (not isinstance(size, int) or isinstance(size, bool) or size <= 0):
             p.append(f"{fid}: size must be a positive integer")
     for cid, c in m["cases"].items():
         for pair in c.get("pairs", []):
+            if not pair.get("science") or not pair.get("calibrators"):
+                p.append(f"case {cid}: pair {pair.get('calibrated')} needs science and calibrators")
+            by_id = {f["id"]: f for f in m["files"]}
+            expected = (
+                [(pair["calibrated"], "calibrated")]
+                + [(i, "science") for i in pair.get("science", [])]
+                + [(i, "calibrator") for i in pair.get("calibrators", [])]
+            )
+            for dp, role in expected:
+                if dp in by_id and by_id[dp]["role"] != role:
+                    p.append(
+                        f"case {cid}: {dp} is listed as {role} but its role is {by_id[dp]['role']}"
+                    )
+            cal = by_id.get(pair["calibrated"])
+            if (
+                cal
+                and cal.get("public")
+                and not all(by_id[i].get("public") for i, _ in expected if i in by_id)
+            ):
+                p.append(f"case {cid}: {pair['calibrated']} is public but an input is not")
             mm = pair.get("mode_mismatch", [])
             if not isinstance(mm, list) or not set(mm) <= set(MODE_KEYS):
                 p.append(f"case {cid}: bad mode_mismatch {mm!r}")
@@ -736,10 +842,14 @@ def cmd_fetch(args) -> int:
             dest = cache / safe_name(f["id"])
             if dest.exists():
                 sha, size = sha256_file(dest)
-                if f["sha256"] == sha:
-                    print(f"have {f['id']}")
-                    continue
-                if f["sha256"] is None:
+                if f["sha256"] is not None and (sha, size) == (f["sha256"], f["size"]):
+                    problem = header_problem(f, dest)
+                    if problem is None:
+                        print(f"have {f['id']}")
+                        continue
+                    print(f"{f['id']}: cached file matches the pin but its {problem}")
+                    _quarantine(dest)
+                elif f["sha256"] is None:
                     if _pin(f, dest, sha, size):
                         print(f"have {f['id']}")
                         changed = True
@@ -770,6 +880,12 @@ def cmd_fetch(args) -> int:
                     f"  MISMATCH: archive file differs from the pin for {f['id']}", file=sys.stderr
                 )
                 _quarantine(dest)
+                failures += 1
+            elif problem := header_problem(f, dest):  # the pinned bytes, but not this product
+                print(
+                    f"  REFUSED {f['id']}: {problem}; kept as {_quarantine(dest).name}",
+                    file=sys.stderr,
+                )
                 failures += 1
     finally:
         if changed:  # also after an interrupt: files pinned so far keep their pins
