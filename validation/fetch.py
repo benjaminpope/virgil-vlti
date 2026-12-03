@@ -477,7 +477,7 @@ def mode_mismatch(science: list[str], calibrators: list[str], facts: dict[str, d
 
 
 def resolve_case(
-    case: dict, today: dt.date, tap=tap_query, header_reader=read_remote_header, log=print
+    case: dict, now: dt.datetime, tap=tap_query, header_reader=read_remote_header, log=print
 ) -> tuple[dict, list[dict]]:
     """Resolve one case to archive products. Returns (case record, file entries)."""
     cal_rows = [
@@ -538,14 +538,14 @@ def resolve_case(
         rel = max(parse_time(raw_rows[r]["release_date"]) for r in raws)
         entry["raw_frames"] = [{"id": r, "release_date": raw_rows[r]["release_date"]} for r in raws]
         entry["release_date"] = rel.strftime("%Y-%m-%dT%H:%M:%SZ")
-        entry["public"] = rel.date() <= today
+        entry["public"] = rel <= now
         # ObsCore's own release date minus the raw-frame release date, in seconds (the raw
         # frames include sky frames taken a few minutes after the object frames).
         entry["obs_release_delta_s"] = round(
             (parse_time(entry["obs_release_date"]) - rel).total_seconds()
         )
         entry["headers"] = facts[dp_id]
-    _propagate_release(pairs, files, today)
+    _propagate_release(pairs, files, now)
     problems += check_case_facts(case, files)
     if problems:
         raise ValidationError("; ".join(problems))
@@ -573,7 +573,7 @@ def resolve_case(
     return record, sorted(files.values(), key=lambda e: e["id"])
 
 
-def _propagate_release(pairs: list[dict], files: dict[str, dict], today: dt.date) -> None:
+def _propagate_release(pairs: list[dict], files: dict[str, dict], now: dt.datetime) -> None:
     """Date an ESO-calibrated product by every raw frame behind it.
 
     Its own header names only the science exposure's raw frames; the calibrators' frames were
@@ -584,7 +584,7 @@ def _propagate_release(pairs: list[dict], files: dict[str, dict], today: dt.date
         entry = files[pair["calibrated"]]
         inputs = [files[i] for i in [*pair["science"], *pair["calibrators"]]]
         entry["release_date"] = max([entry["release_date"], *(e["release_date"] for e in inputs)])
-        entry["public"] = parse_time(entry["release_date"]).date() <= today
+        entry["public"] = parse_time(entry["release_date"]) <= now
 
 
 def check_case_facts(case: dict, files: dict[str, dict]) -> list[str]:
@@ -628,7 +628,7 @@ def cmd_resolve(args) -> int:
     old = (
         read_manifest(args.manifest) if Path(args.manifest).exists() else {"files": [], "cases": {}}
     )
-    today = dt.datetime.now(dt.UTC).date()
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
     records, files = dict(old.get("cases", {})), {f["id"]: f for f in old.get("files", [])}
     failures = 0
     for case in cases:
@@ -636,7 +636,7 @@ def cmd_resolve(args) -> int:
             continue
         print(f"{case['id']}: {case['programme']} night {case['night']}")
         try:
-            record, entries = resolve_case(case, today, tap=lambda q: tap_query(q, args.tap_url))
+            record, entries = resolve_case(case, now, tap=lambda q: tap_query(q, args.tap_url))
         except (ValidationError, urllib.error.URLError) as e:
             print(f"  FAILED: {e}", file=sys.stderr)
             failures += 1
@@ -659,7 +659,8 @@ def cmd_resolve(args) -> int:
     live = set().union(*(_ids_of_record(r) for r in records.values())) if records else set()
     manifest = {
         "schema": SCHEMA,
-        "query_date": today.isoformat(),
+        "query_date": now.date().isoformat(),
+        "query_time": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tap_url": effective_tap_url(args.tap_url),
         "dataportal_url": DATAPORTAL_URL,
         "cases": dict(sorted(records.items())),
@@ -702,6 +703,15 @@ def manifest_problems(m: dict) -> list[str]:
         dt.date.fromisoformat(m["query_date"])
     except ValueError:
         p.append("query_date is not an ISO date")
+    if (
+        "query_time" in m
+    ):  # optional: the UTC instant `public` was judged at (a date alone is coarse)
+        try:
+            ok = parse_time(m["query_time"]).date().isoformat() == m["query_date"]
+        except (ValueError, TypeError, AttributeError):
+            ok = False
+        if not ok:
+            p.append("query_time must be a UTC timestamp on query_date")
     ids = set()
     for f in m["files"]:
         fid = f.get("id")

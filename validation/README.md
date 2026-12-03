@@ -20,7 +20,7 @@ The calibrators of each pair are the ones named in the `ESO PRO RECi RAWj` and `
 
 **Calibrator diameters:** the diameters ESO used for the calibrators are the `ESO QC TF CAL_SC DIAM` and `CAL_FT DIAM` cards (with `ESO QC TF CAL_SC DIAM ERR`) of each `calibrator` file, where their `SOURCE` is `CAT` (a catalogue lookup). Read them only from `calibrator` files. The same cards on `science` and `calibrated` files have `SOURCE` `HDR`: they are the **science target's own** diameter from the observation header (`ESO INS SOBJ DIAMETER`), identical on the two files, and are not a calibrator diameter; using them would divide by the target's disk instead.
 
-A product counts as public when the release date of **every raw frame behind it**, from `dbo.raw`, is on or before the query date. The `obs_release_date` of `ivoa.ObsCore` is stored alongside (as `obs_release_delta_s`, its difference from the raw date in seconds) but is not relied on.
+A product counts as public when the release instant of **every raw frame behind it**, from `dbo.raw`, is at or before the time `resolve` ran (UTC; a release later the same day is not public yet). For an ESO-calibrated product that includes the raw frames of its calibrators. `resolve` records the day as `query_date` and the instant as `query_time`; the committed manifest has no `query_time` (it was written before the field existed) and every release in it is years before its `query_date`. The `obs_release_date` of `ivoa.ObsCore` is stored alongside (as `obs_release_delta_s`, its difference from the raw date in seconds) but is not relied on.
 
 ## Nothing is redistributed
 

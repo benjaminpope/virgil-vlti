@@ -186,6 +186,9 @@ _COLS = [
 ]
 
 
+NOW = dt.datetime(2026, 12, 3, 12, 0, tzinfo=dt.UTC)
+
+
 def _row(dp_id, subtype, target, stem, release="2021-01-01T00:00:00Z"):
     did = vf.ORIGFILE_PREFIX + stem + "_SINGLE_LO_COMB.fits"
     vals = [dp_id, subtype, target, "58849.1", release, "100", did, "ESO-VLTI-A1234", "28.6",
@@ -256,7 +259,7 @@ CASE = {
 def test_resolve_case_with_fake_archive():
     fake = FakeArchive()
     record, files = vf.resolve_case(
-        CASE, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+        CASE, NOW, tap=fake.tap, header_reader=fake.header, log=lambda *_: None
     )
     assert [f["id"] for f in files] == ["ADP.C1", "ADP.C2", "ADP.CAL", "ADP.SCI"]
     roles = {f["id"]: f["role"] for f in files}
@@ -276,7 +279,7 @@ def test_resolve_case_with_fake_archive():
 def test_resolve_case_flags_embargoed_products_as_not_public():
     fake = FakeArchive(release="2030-01-01T00:00:00Z")
     _, files = vf.resolve_case(
-        CASE, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+        CASE, NOW, tap=fake.tap, header_reader=fake.header, log=lambda *_: None
     )
     assert {f["id"]: f["public"] for f in files}["ADP.SCI"] is False
     assert {f["id"]: f["public"] for f in files}["ADP.C1"] is True
@@ -286,7 +289,7 @@ def test_resolve_case_stops_when_header_disagrees_with_case():
     fake = FakeArchive()
     with pytest.raises(vf.ValidationError, match="resolution"):
         vf.resolve_case(
-            dict(CASE, resolution="HIGH"), dt.date(2026, 12, 3), tap=fake.tap,
+            dict(CASE, resolution="HIGH"), NOW, tap=fake.tap,
             header_reader=fake.header, log=lambda *_: None,
         )  # fmt: skip
 
@@ -303,7 +306,7 @@ def test_resolve_case_needs_exactly_one_match_per_input():
 
     with pytest.raises(vf.ValidationError, match="2 uncalibrated"):
         vf.resolve_case(
-            CASE, dt.date(2026, 12, 3), tap=two_matches, header_reader=fake.header,
+            CASE, NOW, tap=two_matches, header_reader=fake.header,
             log=lambda *_: None,
         )  # fmt: skip
 
@@ -315,7 +318,7 @@ def fake_manifest(cache: Path | None = None) -> dict:
     """A resolved synthetic manifest; with ``cache`` also writes pinned FITS files into it."""
     fake = FakeArchive()
     record, files = vf.resolve_case(
-        CASE, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+        CASE, NOW, tap=fake.tap, header_reader=fake.header, log=lambda *_: None
     )
     for f in files:
         f["sha256"], f["size"] = None, None
@@ -346,7 +349,7 @@ def test_resolve_records_mode_mismatch_per_pair():
                                          dual=True)  # fmt: skip
     fake.headers["ADP.C2"]["ESO OBS TARG NAME"] = "CALTWO"
     record, _ = vf.resolve_case(
-        CASE, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+        CASE, NOW, tap=fake.tap, header_reader=fake.header, log=lambda *_: None
     )
     assert [p["mode_mismatch"] for p in record["pairs"]] == [["field"]]
 
@@ -645,19 +648,17 @@ def test_a_science_target_with_no_calibrated_product_is_refused():
     case = {**CASE, "science_targets": ["SYNTH", "TYPO"]}
     fake = FakeArchive()
     with pytest.raises(vf.ValidationError, match="TYPO"):
-        vf.resolve_case(case, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header,
+        vf.resolve_case(case, NOW, tap=fake.tap, header_reader=fake.header,
                         log=lambda *_: None)  # fmt: skip
 
 
 def test_declared_calibrators_must_match_those_eso_used():
     fake = FakeArchive()
     args = {"tap": fake.tap, "header_reader": fake.header, "log": lambda *_: None}
-    record, _ = vf.resolve_case(
-        {**CASE, "calibrators": ["CALTWO", "CALONE"]}, dt.date(2026, 12, 3), **args
-    )
+    record, _ = vf.resolve_case({**CASE, "calibrators": ["CALTWO", "CALONE"]}, NOW, **args)
     assert record["calibrator_names"] == ["CALONE", "CALTWO"]
     with pytest.raises(vf.ValidationError, match="calibrators"):
-        vf.resolve_case({**CASE, "calibrators": ["CALONE"]}, dt.date(2026, 12, 3), **args)
+        vf.resolve_case({**CASE, "calibrators": ["CALONE"]}, NOW, **args)
 
 
 def test_case_problems_check_calibrators_and_binary():
@@ -694,13 +695,34 @@ def test_calibrated_product_is_dated_by_its_calibrators_too():
                     r["release_date"] = late
         return rows
 
-    record, files = vf.resolve_case(CASE, dt.date(2026, 12, 3), tap=tap, header_reader=fake.header,
+    record, files = vf.resolve_case(CASE, NOW, tap=tap, header_reader=fake.header,
                                     log=lambda *_: None)  # fmt: skip
     by_id = {f["id"]: f for f in files}
     assert by_id["ADP.C2"]["public"] is False
     assert by_id["ADP.CAL"]["public"] is False  # it used that calibrator
     assert by_id["ADP.CAL"]["release_date"] == late
     assert by_id["ADP.SCI"]["public"] is True
+
+
+def test_a_release_later_the_same_day_is_not_public_yet():
+    """``public`` compares instants, so a release hours after the query is still embargoed."""
+    release = "2026-12-03T18:00:00Z"
+    args = {"header_reader": FakeArchive().header, "log": lambda *_: None}
+    for now, public in ((NOW, False), (dt.datetime(2026, 12, 3, 18, 0, tzinfo=dt.UTC), True)):
+        fake = FakeArchive(release=release)
+        _, files = vf.resolve_case(CASE, now, tap=fake.tap, **args)
+        flags = {f["id"]: f["public"] for f in files}
+        assert flags == {"ADP.SCI": public, "ADP.CAL": public, "ADP.C1": True, "ADP.C2": True}, now
+
+
+def test_query_time_is_optional_and_checked():
+    m = fake_manifest()
+    assert vf.manifest_problems(m) == []
+    m["query_time"] = "2026-12-03T12:00:00Z"
+    assert vf.manifest_problems(m) == []
+    for bad in ("2026-12-04T12:00:00Z", "noon", 5):
+        m["query_time"] = bad
+        assert "query_time" in " ".join(vf.manifest_problems(m))
 
 
 def test_manifest_problems_rejects_inconsistent_pairs():
@@ -731,8 +753,8 @@ def test_resolve_records_the_tap_url_actually_used(tmp_path, monkeypatch):
     monkeypatch.setattr(
         vf,
         "resolve_case",
-        lambda case, today, tap: real(
-            CASE, today, tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+        lambda case, now, tap: real(
+            CASE, now, tap=fake.tap, header_reader=fake.header, log=lambda *_: None
         ),
     )
     assert vf.cmd_resolve(_resolve_args(tmp_path, "https://tap.example/x/")) == 0
@@ -743,7 +765,7 @@ def test_resolve_does_not_overwrite_the_manifest_when_a_case_fails(tmp_path, mon
     vf.write_manifest(fake_manifest(), tmp_path / "m.json")
     before = (tmp_path / "m.json").read_text()
 
-    def boom(case, today, tap):
+    def boom(case, now, tap):
         raise vf.ValidationError("archive down")
 
     monkeypatch.setattr(vf, "resolve_case", boom)
