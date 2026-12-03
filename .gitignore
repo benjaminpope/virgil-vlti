@@ -5,3 +5,6 @@ __pycache__/
 data/
 build/
 site/
+validation/cache/
+*.fits.part
+*.fits.mismatch

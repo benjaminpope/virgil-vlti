@@ -1,0 +1,139 @@
+schema: virgil-vlti-validation/cases/1
+# Candidate validation cases: public GRAVITY nights for which the ESO archive serves the
+# ESO-calibrated products (the reference), the uncalibrated science products and the
+# calibrator products. `fetch.py resolve` checks every field below against the product
+# headers and the archive, and stops on a disagreement.
+#
+#   night            Paranal local evening date (observations start 0.8 to 1.5 d after
+#                    00:00 UT on this date; most are after midnight UT).
+#   science_targets  ObsCore `target_name` values of the ESO-calibrated products to use.
+#   field            single or dual-field mode (header INSMODE / PRO CATG).
+#   polarisation     combined or split (header ESO INS POLA MODE).
+#   resolution       LOW, MEDIUM or HIGH (header ESO INS SPEC RES).
+#   array            AT or UT (header TELESCOP).
+#   calibrators      names of the calibrators the ESO-calibrated products used (from the
+#                    calibrator headers); `resolve` records them in manifest.json.
+#   binary           true for a resolved binary, kept for later sign and orientation checks;
+#                    taken from the case selection, not yet checked against orbit catalogues.
+#   status           verified: resolved against the archive, products public, headers match;
+#                    unverified: not confirmed; dropped: left out (kept for the record).
+cases:
+  - id: c01-ce-tau
+    programme: 0102.D-0240(B)
+    night: 2019-01-13
+    science_targets: [CE_Tau, HD_53917]
+    calibrators: [HD_31421, HD_42049, HD_50235]
+    field: single
+    polarisation: split
+    resolution: HIGH
+    array: AT
+    binary: false
+    status: verified
+
+  - id: c02-hd-85567
+    programme: 106.212G.003
+    night: 2021-02-09
+    science_targets: [HD_85567, HD_58647]
+    calibrators: [HD_57939, HD_85313, HD_99015]
+    field: single
+    polarisation: combined
+    resolution: HIGH
+    array: AT
+    binary: false
+    status: verified
+
+  - id: c03-ngc-3783
+    programme: 0102.B-0667(C)
+    night: 2019-02-16
+    science_targets: [NGC3783, IRAS_09149-6206]
+    calibrators: [HD 309701, HD 61785, HD 98867, HD102622]
+    field: single
+    polarisation: combined
+    resolution: MEDIUM
+    array: UT
+    binary: false
+    status: verified
+
+  - id: c04-alf-sco
+    programme: 111.24K0.002
+    night: 2023-06-19
+    science_targets: [alfsco]
+    calibrators: [hr6017, iotsgr, omisco]
+    field: single
+    polarisation: split
+    resolution: HIGH
+    array: AT
+    binary: false
+    status: verified
+
+  - id: c05-theta1-ori-c
+    programme: 0100.C-0608(A)
+    night: 2017-10-11
+    science_targets: [tet01_OriC]
+    calibrators: [HD35563, HD36814]
+    field: single
+    polarisation: split
+    resolution: MEDIUM
+    array: AT
+    binary: true
+    status: verified
+
+  - id: c06-lam-vir
+    programme: 109.22XY.001
+    night: 2023-07-21
+    science_targets: [lam Vir]
+    calibrators: [HD 125926, HD131934, HD164856]
+    field: single
+    polarisation: combined
+    resolution: HIGH
+    array: AT
+    binary: true
+    status: verified
+
+  - id: c07-twa-5a
+    programme: 0104.C-0803(A)
+    night: 2020-03-20
+    science_targets: [TWA5A]
+    calibrators: [HD102788, HIP56908]
+    field: dual
+    polarisation: combined
+    resolution: LOW
+    array: AT
+    binary: true
+    status: verified
+
+  - id: c08-gg-tau-a
+    programme: 110.240V.003
+    night: 2022-12-13
+    science_targets: [GG Tau A]
+    calibrators: [HD 285665, TYC 1867-1263-1]
+    field: dual
+    polarisation: split
+    resolution: LOW
+    array: UT
+    binary: true
+    status: verified
+
+  - id: c09-ngc-3227
+    programme: 109.23BY.001
+    night: 2022-05-19
+    science_targets: [NGC 3227]
+    calibrators: [HD 86278, HD 90092]
+    field: dual
+    polarisation: combined
+    resolution: LOW
+    array: UT
+    binary: false
+    status: verified
+
+  - id: c10-pi1-gru
+    programme: 0101.D-0421(A)
+    night: 2018-08-04
+    science_targets: [pi1_gru]
+    calibrators: [HD_209688, HD_215104]
+    field: single
+    polarisation: split
+    resolution: HIGH
+    array: AT
+    binary: false
+    status: verified

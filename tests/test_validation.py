@@ -1,0 +1,547 @@
+"""Offline tests for validation/fetch.py, the case list and the manifest.
+
+Nothing here touches the network: the archive is replaced by small fakes, and the checks of
+the committed manifest only read ``validation/manifest.json``.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import importlib.util
+import json
+import re
+from pathlib import Path
+
+import pytest
+from astropy.io import fits
+
+ROOT = Path(__file__).resolve().parents[1]
+VALIDATION = ROOT / "validation"
+
+_spec = importlib.util.spec_from_file_location("validation_fetch", VALIDATION / "fetch.py")
+vf = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(vf)
+
+
+# ----------------------------------------------------------------------- synthetic headers
+
+
+def make_header(
+    *,
+    dual=False,
+    pola="COMBINED",
+    res="LOW",
+    telescope="ESO-VLTI-A1234",
+    viscal_cals=("GR_SCVS_100_2020-01-01T01:00:00.000_A1234",),
+    sci_stem="GR_SSVS_90_2020-01-01T00:30:00.000_A1234",
+    raw="GRAVI.2020-01-01T00:30:00.000.fits",
+) -> fits.Header:
+    h = fits.Header()
+    h["OBJECT"] = "SYNTH"
+    h["TELESCOP"] = telescope
+    h["INSMODE"] = "DUAL,LOW,COMBINED,COMBINED" if dual else "SINGLE,LOW,COMBINED,COMBINED"
+    h["PROG_ID"] = "000.A-0000(A)"
+    h["DATE-OBS"] = "2020-01-01T00:30:00"
+    h["MJD-OBS"] = 58849.02
+    h["SPEC_RES"] = 28.6
+    h["PROCSOFT"] = "GRAVITY pipeline 9.9.9"
+    h["PROV1"] = sci_stem + "_SINGLE_LO_COMB.fits"
+    for i in range(1, 5):
+        h[f"HIERARCH ESO ISS CONF STATION{i}"] = ["A0", "B2", "D0", "C1"][i - 1]
+    h["HIERARCH ESO INS SPEC RES"] = res
+    h["HIERARCH ESO INS POLA MODE"] = pola
+    h["HIERARCH ESO PRO CATG"] = "DUAL_SCI_VIS_CALIBRATED" if dual else "SINGLE_SCI_VIS_CALIBRATED"
+    h["HIERARCH ESO OBS TARG NAME"] = "SYNTH"
+    h["HIERARCH ESO QC TF CAL_SC DIAM"] = 0.5
+    h["HIERARCH ESO QC TF CAL_SC DIAM SOURCE"] = "CAT"
+    h["HIERARCH ESO PRO REC1 ID"] = "gravity_vis"
+    h["HIERARCH ESO PRO REC1 PIPE ID"] = "gravity/9.9.9"
+    h["HIERARCH ESO PRO REC1 RAW1 NAME"] = raw
+    h["HIERARCH ESO PRO REC1 RAW1 CATG"] = "SINGLE_SCI_RAW"
+    h["HIERARCH ESO PRO REC1 CAL1 NAME"] = "GR_PDRK_x.fits"
+    h["HIERARCH ESO PRO REC1 CAL1 CATG"] = "DARK"
+    h["HIERARCH ESO PRO REC2 ID"] = "gravity_viscal"
+    h["HIERARCH ESO PRO REC2 PIPE ID"] = "gravity/9.9.9"
+    h["HIERARCH ESO PRO REC2 RAW1 NAME"] = sci_stem
+    h["HIERARCH ESO PRO REC2 RAW1 CATG"] = "SINGLE_SCI_VIS"
+    for j, stem in enumerate(viscal_cals, 1):
+        h[f"HIERARCH ESO PRO REC2 CAL{j} NAME"] = stem
+        h[f"HIERARCH ESO PRO REC2 CAL{j} CATG"] = "SINGLE_CAL_VIS"
+    for k, (name, value) in enumerate([("force-calib", "true"), ("maxdeg-tfvis-sc", "5")], 1):
+        h[f"HIERARCH ESO PRO REC2 PARAM{k} NAME"] = name
+        h[f"HIERARCH ESO PRO REC2 PARAM{k} VALUE"] = value
+    return h
+
+
+def header_bytes(h: fits.Header) -> bytes:
+    return h.tostring(sep="", endcard=True, padding=True).encode("ascii")
+
+
+# ----------------------------------------------------------------------- header parsing
+
+
+def test_parse_header_facts_synthetic():
+    f = vf.parse_header_facts(make_header())
+    assert f["pipeline_id"] == "gravity/9.9.9"
+    assert f["resolution"] == "LOW" and f["polarisation"] == "combined" and f["field"] == "single"
+    assert f["stations"] == ["A0", "B2", "D0", "C1"]
+    assert vf.array_of(f["telescope"]) == "AT"
+    viscal = next(r for r in f["recipes"] if r["id"] == "gravity_viscal")
+    assert viscal["params"] == {"force-calib": "true", "maxdeg-tfvis-sc": "5"}
+    assert f["viscal_recipe_index"] == viscal["index"] == 2
+    sci, cal = vf.viscal_inputs(f)
+    assert sci == ["GR_SSVS_90_2020-01-01T00:30:00.000_A1234"]
+    assert cal == ["GR_SCVS_100_2020-01-01T01:00:00.000_A1234"]
+    assert vf.raw_ids_of(f) == ["GRAVI.2020-01-01T00:30:00.000"]
+    assert f["diameter_cards"]["ESO QC TF CAL_SC DIAM"] == 0.5
+    json.dumps(f)  # JSON-serialisable
+
+
+def test_parse_header_facts_dual_ut_split():
+    f = vf.parse_header_facts(make_header(dual=True, pola="SPLIT", telescope="ESO-VLTI-U1234"))
+    assert f["field"] == "dual" and f["polarisation"] == "split"
+    assert vf.array_of(f["telescope"]) == "UT"
+
+
+def test_viscal_inputs_requires_the_recipe():
+    h = make_header()
+    h["HIERARCH ESO PRO REC2 ID"] = "gravity_vis"
+    with pytest.raises(vf.ValidationError):
+        vf.viscal_inputs(vf.parse_header_facts(h))
+
+
+def test_header_end_detection_and_parsing():
+    h = make_header()
+    data = header_bytes(h) + b"\0" * 5000
+    end = vf.find_header_end(data)
+    assert end is not None and end <= len(header_bytes(h))
+    assert data[end - 80 : end].startswith(b"END")
+    parsed = vf.parse_header_bytes(data)
+    assert parsed["OBJECT"] == "SYNTH"
+    assert vf.parse_header_facts(parsed) == vf.parse_header_facts(h)
+    assert vf.find_header_end(data[:200]) is None
+    with pytest.raises(vf.ValidationError):
+        vf.parse_header_bytes(data[:200])
+
+
+# ----------------------------------------------------------------------- cases
+
+
+def test_cases_yaml_loads_and_is_consistent():
+    cases = vf.load_cases()
+    assert len(cases) == 10
+    assert {c["status"] for c in cases} <= set(vf.STATUSES)
+    assert {c["field"] for c in cases} == {"single", "dual"}
+    assert {c["polarisation"] for c in cases} == {"combined", "split"}
+    assert {c["resolution"] for c in cases} == {"LOW", "MEDIUM", "HIGH"}
+    assert {c["array"] for c in cases} == {"AT", "UT"}
+    assert sum(c["binary"] for c in cases) == 4
+
+
+def test_case_problems_reports_each_defect():
+    good = vf.load_cases()[0]
+    assert vf.case_problems(good) == []
+    bad = dict(good, field="triple", night="19-01-2019", science_targets=[])
+    problems = " ".join(vf.case_problems(bad))
+    assert "field" in problems and "night" in problems and "science_targets" in problems
+    assert vf.case_problems({"id": "x"})
+
+
+def test_queries_are_quoted_and_windowed():
+    case = {"programme": "0104.C-0803(A)", "night": dt.date(2020, 3, 20)}
+    q = vf.calibrated_query(case)
+    assert "proposal_id='0104.C-0803(A)'" in q and "dataproduct_subtype='calibrated'" in q
+    lo = (dt.date(2020, 3, 20) - dt.date(1858, 11, 17)).days + 0.8
+    assert f"t_min > {lo}" in q
+    assert vf.sql_quote("a'b") == "'a''b'"
+    assert "LIKE 'ivo://eso.org/origfile?STEM%'" in vf.stems_query(["STEM"])
+    assert "IN ('A', 'B')" in vf.raw_query(["B", "A"])
+
+
+def test_safe_name_has_no_colons():
+    assert vf.safe_name("ADP.2026-10-28T10:23:21.955") == "ADP.2026-10-28T10_23_21.955.fits"
+
+
+# ----------------------------------------------------------------------- resolve (fake archive)
+
+_COLS = [
+    "dp_id",
+    "dataproduct_subtype",
+    "target_name",
+    "t_min",
+    "obs_release_date",
+    "access_estsize",
+    "obs_creator_did",
+    "facility_name",
+    "em_res_power",
+    "obstech",
+    "proposal_id",
+]
+
+
+def _row(dp_id, subtype, target, stem, release="2021-01-01T00:00:00Z"):
+    did = vf.ORIGFILE_PREFIX + stem + "_SINGLE_LO_COMB.fits"
+    vals = [dp_id, subtype, target, "58849.1", release, "100", did, "ESO-VLTI-A1234", "28.6",
+            "INTERFEROMETRY,DIRECT", "000.A-0000(A)"]  # fmt: skip
+    return dict(zip(_COLS, vals, strict=True))
+
+
+SCI = "GR_SSVS_90_2020-01-01T00:30:00.000_A1234"
+CAL1 = "GR_SCVS_100_2020-01-01T01:00:00.000_A1234"
+CAL2 = "GR_SCVS_101_2020-01-01T01:30:00.000_A1234"
+
+
+class FakeArchive:
+    """Stands in for TAP and the data portal for one synthetic night."""
+
+    def __init__(self, release="2021-01-01T00:00:00Z"):
+        self.release = release
+        self.queries = []
+        raw_sci, raw_c1, raw_c2 = (
+            "GRAVI.2020-01-01T00:30:00.000.fits",
+            "GRAVI.2020-01-01T01:00:00.000.fits",
+            "GRAVI.2020-01-01T01:30:00.000.fits",
+        )
+        self.headers = {
+            "ADP.CAL": make_header(viscal_cals=(CAL1, CAL2), sci_stem=SCI, raw=raw_sci),
+            "ADP.SCI": make_header(sci_stem=SCI, raw=raw_sci),
+            "ADP.C1": make_header(sci_stem=CAL1, raw=raw_c1),
+            "ADP.C2": make_header(sci_stem=CAL2, raw=raw_c2),
+        }
+        self.headers["ADP.C1"]["ESO OBS TARG NAME"] = "CALONE"
+        self.headers["ADP.C2"]["ESO OBS TARG NAME"] = "CALTWO"
+
+    def tap(self, adql):
+        self.queries.append(adql)
+        if "FROM ivoa.ObsCore" in adql and "'calibrated'" in adql:
+            return [
+                _row("ADP.CAL", "calibrated", "SYNTH", "GR_SVCS_90_2020-01-01T00:30:00.000_A1234"),
+                _row("ADP.OTHER", "calibrated", "NOT_WANTED", "GR_SVCS_91_x"),
+            ]
+        if "FROM ivoa.ObsCore" in adql:
+            return [
+                _row("ADP.SCI", "uncalibrated", "SYNTH", SCI),
+                _row("ADP.C1", "uncalibrated", "STD,SINGLE", CAL1),
+                _row("ADP.C2", "uncalibrated", "STD,SINGLE", CAL2),
+            ]
+        if "FROM dbo.raw" in adql:
+            return [
+                {"dp_id": "GRAVI.2020-01-01T00:30:00.000", "release_date": self.release,
+                 "prog_id": "x"},
+                {"dp_id": "GRAVI.2020-01-01T01:00:00.000", "release_date": "2020-01-01T01:00:00Z",
+                 "prog_id": "x"},
+                {"dp_id": "GRAVI.2020-01-01T01:30:00.000", "release_date": "2020-01-01T01:30:00Z",
+                 "prog_id": "x"},
+            ]  # fmt: skip
+        raise AssertionError(adql)
+
+    def header(self, dp_id):
+        return self.headers[dp_id]
+
+
+CASE = {
+    "id": "synth", "programme": "000.A-0000(A)", "night": "2019-12-31",
+    "science_targets": ["SYNTH"], "field": "single", "polarisation": "combined",
+    "resolution": "LOW", "array": "AT", "status": "unverified",
+}  # fmt: skip
+
+
+def test_resolve_case_with_fake_archive():
+    fake = FakeArchive()
+    record, files = vf.resolve_case(
+        CASE, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+    )
+    assert [f["id"] for f in files] == ["ADP.C1", "ADP.C2", "ADP.CAL", "ADP.SCI"]
+    roles = {f["id"]: f["role"] for f in files}
+    assert roles == {"ADP.CAL": "calibrated", "ADP.SCI": "science", "ADP.C1": "calibrator",
+                     "ADP.C2": "calibrator"}  # fmt: skip
+    (pair,) = record["pairs"]
+    assert pair["calibrated"] == "ADP.CAL" and pair["science"] == ["ADP.SCI"]
+    assert pair["calibrators"] == ["ADP.C1", "ADP.C2"]
+    assert pair["viscal_params"] == {"force-calib": "true", "maxdeg-tfvis-sc": "5"}
+    assert record["calibrator_names"] == ["CALONE", "CALTWO"]
+    assert all(f["public"] for f in files)
+    assert files[3]["release_date"] == "2021-01-01T00:00:00Z"
+    assert files[3]["obs_release_delta_s"] == 0
+    assert files[3]["headers"]["pipeline_id"] == "gravity/9.9.9"
+
+
+def test_resolve_case_flags_embargoed_products_as_not_public():
+    fake = FakeArchive(release="2030-01-01T00:00:00Z")
+    _, files = vf.resolve_case(
+        CASE, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+    )
+    assert {f["id"]: f["public"] for f in files}["ADP.SCI"] is False
+    assert {f["id"]: f["public"] for f in files}["ADP.C1"] is True
+
+
+def test_resolve_case_stops_when_header_disagrees_with_case():
+    fake = FakeArchive()
+    with pytest.raises(vf.ValidationError, match="resolution"):
+        vf.resolve_case(
+            dict(CASE, resolution="HIGH"), dt.date(2026, 12, 3), tap=fake.tap,
+            header_reader=fake.header, log=lambda *_: None,
+        )  # fmt: skip
+
+
+def test_resolve_case_needs_exactly_one_match_per_input():
+    fake = FakeArchive()
+    orig = fake.tap
+
+    def two_matches(adql):
+        rows = orig(adql)
+        if "FROM ivoa.ObsCore" in adql and "'calibrated'" not in adql:
+            rows.append(_row("ADP.SCI2", "uncalibrated", "SYNTH", SCI))
+        return rows
+
+    with pytest.raises(vf.ValidationError, match="2 uncalibrated"):
+        vf.resolve_case(
+            CASE, dt.date(2026, 12, 3), tap=two_matches, header_reader=fake.header,
+            log=lambda *_: None,
+        )  # fmt: skip
+
+
+# ----------------------------------------------------------------------- manifest schema
+
+
+def fake_manifest(cache: Path | None = None) -> dict:
+    """A resolved synthetic manifest; with ``cache`` also writes pinned FITS files into it."""
+    fake = FakeArchive()
+    record, files = vf.resolve_case(
+        CASE, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+    )
+    for f in files:
+        f["sha256"], f["size"] = None, None
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            path = cache / vf.safe_name(f["id"])
+            fits.HDUList([fits.PrimaryHDU(header=fake.header(f["id"]))]).writeto(path)
+            f["sha256"], f["size"] = vf.sha256_file(path)
+    return {"schema": vf.SCHEMA, "query_date": "2026-12-03", "cases": {"synth": record},
+            "files": files}  # fmt: skip
+
+
+def test_fake_manifest_is_valid():
+    assert vf.manifest_problems(fake_manifest()) == []
+
+
+@pytest.mark.parametrize(
+    "mutate, fragment",
+    [
+        (lambda m: m.update(schema="other/1"), "schema"),
+        (lambda m: m.pop("files"), "missing 'files'"),
+        (lambda m: m.update(query_date="yesterday"), "query_date"),
+        (lambda m: m["files"][0].update(role="oracle"), "bad role"),
+        (lambda m: m["files"][0].pop("headers"), "missing 'headers'"),
+        (lambda m: m["files"][0].update(sha256="abc", size=5), "64 lower-case hex"),
+        (lambda m: m["files"][0].update(sha256="0" * 64, size=None), "both set or both null"),
+        (lambda m: m["files"][0].update(sha256="0" * 64, size=-1), "positive integer"),
+        (lambda m: m["files"].append(copy.deepcopy(m["files"][0])), "duplicate"),
+        (lambda m: m["files"].pop(), "is not in files"),
+    ],
+)
+def test_manifest_problems_detects_defects(mutate, fragment):
+    m = fake_manifest()
+    mutate(m)
+    assert fragment in " ".join(vf.manifest_problems(m))
+
+
+def test_write_manifest_refuses_invalid(tmp_path):
+    m = fake_manifest()
+    m["schema"] = "bad"
+    with pytest.raises(vf.ValidationError):
+        vf.write_manifest(m, tmp_path / "m.json")
+    assert not (tmp_path / "m.json").exists()
+
+
+def test_manifest_round_trip(tmp_path):
+    m = fake_manifest()
+    vf.write_manifest(m, tmp_path / "m.json")
+    assert vf.read_manifest(tmp_path / "m.json") == json.loads(json.dumps(m))
+
+
+# ----------------------------------------------------------------------- check (fake cache)
+
+
+def test_check_with_empty_cache_passes_unless_strict(tmp_path):
+    m = fake_manifest()
+    logs = []
+    assert vf.check_files(m, tmp_path / "nothing", log=logs.append) == 0
+    assert "4 missing" in logs[-1]
+    assert vf.check_files(m, tmp_path / "nothing", strict=True, log=lambda *_: None) == 1
+
+
+def test_check_verifies_a_populated_cache(tmp_path):
+    m = fake_manifest(tmp_path / "cache")
+    logs = []
+    assert vf.check_files(m, tmp_path / "cache", strict=True, log=logs.append) == 0
+    assert "4 ok, 0 missing" in logs[-1]
+
+
+def test_check_reports_missing_file_without_failing(tmp_path):
+    m = fake_manifest(tmp_path / "cache")
+    (tmp_path / "cache" / vf.safe_name("ADP.C1")).unlink()
+    logs = []
+    assert vf.check_files(m, tmp_path / "cache", log=logs.append) == 0
+    assert "3 ok, 1 missing" in logs[-1]
+    assert vf.check_files(m, tmp_path / "cache", strict=True, log=lambda *_: None) == 1
+
+
+def test_check_fails_on_corrupt_file(tmp_path):
+    m = fake_manifest(tmp_path / "cache")
+    with open(tmp_path / "cache" / vf.safe_name("ADP.SCI"), "ab") as f:
+        f.write(b"x")
+    logs = []
+    assert vf.check_files(m, tmp_path / "cache", log=logs.append) == 1
+    assert any("BAD ADP.SCI" in line for line in logs)
+
+
+def test_check_fails_when_header_facts_differ(tmp_path):
+    m = fake_manifest(tmp_path / "cache")
+    next(f for f in m["files"] if f["id"] == "ADP.CAL")["headers"]["pipeline_id"] = "gravity/0.0.0"
+    logs = []
+    assert vf.check_files(m, tmp_path / "cache", log=logs.append) == 1
+    assert any("header facts differ" in line for line in logs)
+
+
+def test_check_reports_unpinned_files(tmp_path):
+    m = fake_manifest(tmp_path / "cache")
+    next(f for f in m["files"] if f["id"] == "ADP.SCI").update(sha256=None, size=None)
+    assert vf.check_files(m, tmp_path / "cache", log=lambda *_: None) == 0
+    assert vf.check_files(m, tmp_path / "cache", strict=True, log=lambda *_: None) == 1
+
+
+def test_check_case_selection(tmp_path):
+    m = fake_manifest(tmp_path / "cache")
+    assert vf.check_files(m, tmp_path / "cache", ["synth"], strict=True, log=lambda *_: None) == 0
+    with pytest.raises(vf.ValidationError):
+        vf.check_files(m, tmp_path / "cache", ["nope"], log=lambda *_: None)
+
+
+def test_cli_check_uses_environment_cache(tmp_path, monkeypatch, capsys):
+    m = fake_manifest(tmp_path / "cache")
+    vf.write_manifest(m, tmp_path / "m.json")
+    monkeypatch.setenv(vf.CACHE_ENV, str(tmp_path / "cache"))
+    assert vf.main(["check", "--manifest", str(tmp_path / "m.json"), "--strict"]) == 0
+    assert "4 ok" in capsys.readouterr().out
+    assert vf.main(["check", "--manifest", str(tmp_path / "m.json"), "--cache",
+                    str(tmp_path / "empty")]) == 0  # fmt: skip
+    assert vf.main(["check", "--manifest", str(tmp_path / "m.json"), "--cache",
+                    str(tmp_path / "empty"), "--strict"]) == 1  # fmt: skip
+
+
+def test_cache_dir_default_and_override(monkeypatch):
+    monkeypatch.delenv(vf.CACHE_ENV, raising=False)
+    assert vf.cache_dir() == Path("~/.cache/virgil-vlti-validation").expanduser()
+    monkeypatch.setenv(vf.CACHE_ENV, "/somewhere")
+    assert vf.cache_dir() == Path("/somewhere")
+    assert vf.cache_dir("/flag") == Path("/flag")
+
+
+# ----------------------------------------------------------------------- fetch (fake download)
+
+
+def test_fetch_pins_new_files_and_refuses_changed_ones(tmp_path, monkeypatch):
+    m = fake_manifest()
+    vf.write_manifest(m, tmp_path / "m.json")
+    payload = {}
+
+    def fake_download(dp_id, dest):
+        data = payload.get(dp_id, dp_id.encode() * 10)
+        dest.write_bytes(data)
+        return vf.sha256_file(dest)
+
+    monkeypatch.setattr(vf, "download", fake_download)
+    cache = tmp_path / "cache"
+    assert vf.main(["fetch", "--manifest", str(tmp_path / "m.json"), "--cache", str(cache)]) == 0
+    pinned = vf.read_manifest(tmp_path / "m.json")
+    assert all(f["sha256"] and f["size"] for f in pinned["files"])
+    # A second fetch finds the cached files and changes nothing.
+    assert vf.main(["fetch", "--manifest", str(tmp_path / "m.json"), "--cache", str(cache)]) == 0
+    # A different archive file for a pinned identifier is refused.
+    (cache / vf.safe_name("ADP.C1")).unlink()
+    payload["ADP.C1"] = b"changed upstream"
+    assert vf.main(["fetch", "--manifest", str(tmp_path / "m.json"), "--cache", str(cache)]) == 1
+    assert (cache / (vf.safe_name("ADP.C1") + ".mismatch")).exists() or not (
+        cache / vf.safe_name("ADP.C1")
+    ).exists()
+    assert vf.read_manifest(tmp_path / "m.json")["files"] == pinned["files"]
+
+
+def test_fetch_skips_embargoed_files(tmp_path, monkeypatch):
+    m = fake_manifest()
+    m["files"][0]["public"] = False
+    vf.write_manifest(m, tmp_path / "m.json")
+    monkeypatch.setattr(
+        vf, "download", lambda dp_id, dest: (dest.write_bytes(b"x"), ("0" * 64, 1))[1]
+    )
+    assert vf.main(["fetch", "--manifest", str(tmp_path / "m.json"),
+                    "--cache", str(tmp_path / "cache")]) == 1  # fmt: skip
+    assert not (tmp_path / "cache" / vf.safe_name(m["files"][0]["id"])).exists()
+
+
+# ----------------------------------------------------------------------- the committed files
+
+MANIFEST = VALIDATION / "manifest.json"
+
+
+def _committed():
+    return json.loads(MANIFEST.read_text())
+
+
+def test_committed_manifest_is_valid_and_matches_cases():
+    m = _committed()
+    assert vf.manifest_problems(m) == []
+    cases = {c["id"]: c for c in vf.load_cases()}
+    assert set(m["cases"]) <= set(cases)
+    for cid, c in cases.items():
+        if c["status"] == "verified":
+            assert cid in m["cases"], f"{cid} is marked verified but is not in the manifest"
+        if cid in m["cases"]:
+            assert m["cases"][cid]["programme"] == c["programme"]
+            assert m["cases"][cid]["night"] == str(c["night"])
+            if "calibrators" in c:
+                assert sorted(m["cases"][cid]["calibrator_names"]) == sorted(c["calibrators"])
+
+
+def test_committed_manifest_records_only_public_products():
+    for f in _committed()["files"]:
+        assert f["public"] is True
+        assert f["release_date"] <= _committed()["query_date"] + "T23:59:59Z"
+
+
+def test_committed_manifest_headers_are_complete():
+    for f in _committed()["files"]:
+        h = f["headers"]
+        assert h["pipeline_id"], f["id"]
+        assert h["resolution"] and h["polarisation"] and len(h["stations"]) == 4
+        if f["role"] == "calibrated":
+            assert h["viscal_recipe_index"] is not None
+            assert h["recipes"][h["viscal_recipe_index"] - 1]["params"]
+
+
+def test_manifest_has_no_local_paths():
+    text = MANIFEST.read_text()
+    for needle in (str(Path.home()), "/Users/", "/home/", "/private/", "\\Users\\", "~/"):
+        assert needle not in text, needle
+
+    def walk(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                yield from walk(k)
+                yield from walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                yield from walk(v)
+        elif isinstance(x, str):
+            yield x
+
+    for s in walk(_committed()):
+        assert not s.startswith(("/", "~")), s
+        assert not re.match(r"^[A-Za-z]:[\\/]", s), s
+
+
+def test_committed_files_hold_no_fits_data():
+    assert not list(VALIDATION.rglob("*.fits*"))
