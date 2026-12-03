@@ -90,6 +90,9 @@ cases:
     binary: true
     status: verified
 
+  # c07: the science is dual-field but ESO calibrated it with single-field calibrators
+  # (force-calib=true), in both products. This case tests that forced calibration, not a
+  # matched dual-field one; the manifest records it as mode_mismatch: [field].
   - id: c07-twa-5a
     programme: 0104.C-0803(A)
     night: 2020-03-20

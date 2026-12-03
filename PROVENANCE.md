@@ -120,7 +120,7 @@ Stage 1 of design/matisse_plan.md. MATISSE is outside the maintainer's expertise
 Each review lists its sources and says how far each was read (`gravity_calibration_review.md` §11, `matisse_calibration_review.md` §11), with **[unverified]** marking claims not checked against a primary source. The PIONIER numbers come from our own analysis (`design/pionier_systematics.md`).
 
 ## Independent validation
-virgil-vlti is checked independently in a private validation suite, built on separate code that shares nothing with this package. Status, as reported on 2026-10-04 for branch `pair-test`:
+virgil-vlti is checked independently in a private validation suite, built on separate code that shares nothing with this package. The public validation in `validation/` (ten public GRAVITY nights, a checksummed manifest of ESO's products, a fetch script; no comparison code yet) is **not** an independent check, and nothing in the table below comes from it: once comparison code is added there it will run `virgil-vlti-calibrate` from this repository, so its results will be a public *reproduction* of check 1, not independent confirmation of the `gravity_viscal` port, and they must not be recorded as **Independent: passed**. How its ten cases relate to check 1's four is not yet recorded; if the two suites are compared, say how here. Status, as reported on 2026-10-04 for branch `pair-test`:
 
 | # | Check | Status |
 |---|---|---|

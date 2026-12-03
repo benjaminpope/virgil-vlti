@@ -60,7 +60,11 @@ The cache is `~/.cache/virgil-vlti-validation` by default; set `VIRGIL_VLTI_VALI
 
 ## What is in the manifest
 
-Per file: `id` (archive identifier), `original_name`, `role`, `size`, `sha256`, `release_date` (latest raw frame), `public`, and `headers`. Per case: the programme, night, the calibrator names, and its `pairs`, each linking one ESO-calibrated product to the science product and the calibrators it used, with the `gravity_viscal` parameters. A `null` size and sha256 mean the case is resolved but not yet downloaded.
+Per file: `id` (archive identifier), `original_name`, `role`, `size`, `sha256`, `release_date` (latest raw frame), `public`, and `headers`. Per case: the programme, night, the calibrator names, and its `pairs`, each linking one ESO-calibrated product to the science product and the calibrators it used, with the `gravity_viscal` parameters and `mode_mismatch` (see below). A `null` size and sha256 mean the case is resolved but not yet downloaded.
+
+## A pair is not always like for like
+
+ESO ran `gravity_viscal` with `force-calib=true` on every product, which lets it calibrate science taken in one mode with a calibrator taken in another. For each pair the manifest lists in `mode_mismatch` the keys (`field`, `polarisation`, `resolution`) on which a calibrator differs from the science exposure; it is empty when they all match. In this set it is not empty for **both** products of `c07-twa-5a`: the science is dual-field, and the calibrators ESO used were observed in single-field mode. So `c07` tests our reproduction of ESO's forced calibration, not a matched dual-field calibration, and a comparison there must apply the same forced pairing. There is no case here in which a dual-field calibrator calibrates dual-field AT science; that needs another night.
 
 ## What comes next
 

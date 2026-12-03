@@ -329,6 +329,41 @@ def fake_manifest(cache: Path | None = None) -> dict:
             "files": files}  # fmt: skip
 
 
+def test_mode_mismatch_names_the_keys_that_differ():
+    sci = {"field": "dual", "polarisation": "combined", "resolution": "LOW"}
+    same = dict(sci)
+    single = {**sci, "field": "single"}
+    split_med = {**sci, "polarisation": "split", "resolution": "MEDIUM"}
+    facts = {"s": sci, "a": same, "b": single, "c": split_med}
+    assert vf.mode_mismatch(["s"], ["a"], facts) == []
+    assert vf.mode_mismatch(["s"], ["a", "b"], facts) == ["field"]
+    assert vf.mode_mismatch(["s"], ["c"], facts) == ["polarisation", "resolution"]
+
+
+def test_resolve_records_mode_mismatch_per_pair():
+    fake = FakeArchive()
+    fake.headers["ADP.C2"] = make_header(sci_stem=CAL2, raw="GRAVI.2020-01-01T01:30:00.000.fits",
+                                         dual=True)  # fmt: skip
+    fake.headers["ADP.C2"]["ESO OBS TARG NAME"] = "CALTWO"
+    record, _ = vf.resolve_case(
+        CASE, dt.date(2026, 12, 3), tap=fake.tap, header_reader=fake.header, log=lambda *_: None
+    )
+    assert [p["mode_mismatch"] for p in record["pairs"]] == [["field"]]
+
+
+def test_manifest_rejects_a_bad_mode_mismatch():
+    m = fake_manifest()
+    m["cases"]["synth"]["pairs"][0]["mode_mismatch"] = ["colour"]
+    assert "mode_mismatch" in " ".join(vf.manifest_problems(m))
+
+
+def test_committed_manifest_flags_the_forced_dual_field_case():
+    m = _committed()
+    flagged = {cid for cid, c in m["cases"].items() for p in c["pairs"] if p["mode_mismatch"]}
+    assert flagged == {"c07-twa-5a"}
+    assert all(p["mode_mismatch"] == ["field"] for p in m["cases"]["c07-twa-5a"]["pairs"])
+
+
 def test_fake_manifest_is_valid():
     assert vf.manifest_problems(fake_manifest()) == []
 
@@ -449,31 +484,97 @@ def test_cache_dir_default_and_override(monkeypatch):
 # ----------------------------------------------------------------------- fetch (fake download)
 
 
-def test_fetch_pins_new_files_and_refuses_changed_ones(tmp_path, monkeypatch):
-    m = fake_manifest()
-    vf.write_manifest(m, tmp_path / "m.json")
-    payload = {}
+def _fits_download(payload=None):
+    """A fake ``download`` that writes a valid FITS file with the synthetic product's header."""
+    archive, payload = FakeArchive(), {} if payload is None else payload
 
     def fake_download(dp_id, dest):
-        data = payload.get(dp_id, dp_id.encode() * 10)
-        dest.write_bytes(data)
+        if dp_id in payload:
+            dest.write_bytes(payload[dp_id])
+        else:
+            fits.HDUList([fits.PrimaryHDU(header=archive.headers[dp_id])]).writeto(dest)
         return vf.sha256_file(dest)
 
-    monkeypatch.setattr(vf, "download", fake_download)
+    return fake_download
+
+
+def _fetch(tmp_path, *extra):
+    return vf.main(
+        [
+            "fetch",
+            "--manifest",
+            str(tmp_path / "m.json"),
+            "--cache",
+            str(tmp_path / "cache"),
+            *extra,
+        ]
+    )
+
+
+def test_fetch_pins_new_files_and_refuses_changed_ones(tmp_path, monkeypatch):
+    vf.write_manifest(fake_manifest(), tmp_path / "m.json")
+    payload = {}
+    monkeypatch.setattr(vf, "download", _fits_download(payload))
     cache = tmp_path / "cache"
-    assert vf.main(["fetch", "--manifest", str(tmp_path / "m.json"), "--cache", str(cache)]) == 0
+    assert _fetch(tmp_path) == 0
     pinned = vf.read_manifest(tmp_path / "m.json")
     assert all(f["sha256"] and f["size"] for f in pinned["files"])
+    assert vf.main(["check", "--strict", "--manifest", str(tmp_path / "m.json"),
+                    "--cache", str(cache)]) == 0  # fmt: skip
     # A second fetch finds the cached files and changes nothing.
-    assert vf.main(["fetch", "--manifest", str(tmp_path / "m.json"), "--cache", str(cache)]) == 0
+    assert _fetch(tmp_path) == 0
     # A different archive file for a pinned identifier is refused.
     (cache / vf.safe_name("ADP.C1")).unlink()
     payload["ADP.C1"] = b"changed upstream"
-    assert vf.main(["fetch", "--manifest", str(tmp_path / "m.json"), "--cache", str(cache)]) == 1
-    assert (cache / (vf.safe_name("ADP.C1") + ".mismatch")).exists() or not (
-        cache / vf.safe_name("ADP.C1")
-    ).exists()
+    assert _fetch(tmp_path) == 1
+    assert (cache / (vf.safe_name("ADP.C1") + ".mismatch")).exists()
+    assert not (cache / vf.safe_name("ADP.C1")).exists()
     assert vf.read_manifest(tmp_path / "m.json")["files"] == pinned["files"]
+
+
+def test_fetch_does_not_pin_a_download_that_is_not_the_product(tmp_path, monkeypatch):
+    """An error page served with status 200 must not become the reference checksum."""
+    vf.write_manifest(fake_manifest(), tmp_path / "m.json")
+    monkeypatch.setattr(vf, "download", _fits_download({"ADP.C1": b"<html>try again</html>"}))
+    assert _fetch(tmp_path) == 1
+    files = {f["id"]: f for f in vf.read_manifest(tmp_path / "m.json")["files"]}
+    assert files["ADP.C1"]["sha256"] is None and files["ADP.C1"]["size"] is None
+    assert all(f["sha256"] for i, f in files.items() if i != "ADP.C1")
+    assert (tmp_path / "cache" / (vf.safe_name("ADP.C1") + ".mismatch")).exists()
+    # The next run fetches it afresh and pins the right file.
+    monkeypatch.setattr(vf, "download", _fits_download())
+    assert _fetch(tmp_path) == 0
+    assert vf.read_manifest(tmp_path / "m.json")["files"][0]["sha256"]
+
+
+def test_fetch_does_not_pin_a_cached_file_that_is_not_the_product(tmp_path, monkeypatch):
+    vf.write_manifest(fake_manifest(), tmp_path / "m.json")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / vf.safe_name("ADP.C2")).write_bytes(b"truncated")
+    monkeypatch.setattr(vf, "download", _fits_download())
+    assert _fetch(tmp_path) == 0  # the bad cached file was set aside and fetched afresh
+    assert (cache / (vf.safe_name("ADP.C2") + ".mismatch")).read_bytes() == b"truncated"
+    assert vf.main(["check", "--strict", "--manifest", str(tmp_path / "m.json"),
+                    "--cache", str(cache)]) == 0  # fmt: skip
+
+
+def test_fetch_survives_a_broken_stream_and_keeps_earlier_pins(tmp_path, monkeypatch):
+    import http.client
+
+    vf.write_manifest(fake_manifest(), tmp_path / "m.json")
+    good = _fits_download()
+
+    def flaky(dp_id, dest):
+        if dp_id == "ADP.SCI":
+            raise http.client.IncompleteRead(b"partial")
+        return good(dp_id, dest)
+
+    monkeypatch.setattr(vf, "download", flaky)
+    assert _fetch(tmp_path) == 1
+    files = {f["id"]: f for f in vf.read_manifest(tmp_path / "m.json")["files"]}
+    assert files["ADP.SCI"]["sha256"] is None
+    assert all(f["sha256"] for i, f in files.items() if i != "ADP.SCI")
 
 
 def test_fetch_skips_embargoed_files(tmp_path, monkeypatch):

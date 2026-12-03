@@ -18,6 +18,7 @@ import argparse
 import csv
 import datetime as dt
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -406,6 +407,23 @@ def _match_stem(rows: list[dict], stem: str) -> dict:
     return hits[0]
 
 
+MODE_KEYS = ("field", "polarisation", "resolution")
+
+
+def mode_mismatch(science: list[str], calibrators: list[str], facts: dict[str, dict]) -> list[str]:
+    """Mode keys (field, polarisation, resolution) on which a calibrator differs from the science.
+
+    ESO's ``gravity_viscal`` can be run with ``force-calib=true`` on a calibrator taken in another
+    mode, so a pair can be valid for ESO and still not be a like-for-like calibration. The
+    manifest records which keys differ so that a later comparison is told, not left to rediscover.
+    """
+    return [
+        key
+        for key in MODE_KEYS
+        if any(facts[c][key] != facts[s][key] for s in science for c in calibrators)
+    ]
+
+
 def resolve_case(
     case: dict, today: dt.date, tap=tap_query, header_reader=read_remote_header, log=print
 ) -> tuple[dict, list[dict]]:
@@ -448,6 +466,8 @@ def resolve_case(
         if dp_id not in facts:
             log(f"  header {dp_id} ({entry['target_name']})")
             facts[dp_id] = parse_header_facts(header_reader(dp_id))
+    for pair in pairs:
+        pair["mode_mismatch"] = mode_mismatch(pair["science"], pair["calibrators"], facts)
     # Raw-frame release dates are the authoritative statement of when a product became public.
     raw_ids = sorted({r for f in facts.values() for r in raw_ids_of(f)})
     raw_rows = {r["dp_id"]: r for batch in chunks(raw_ids, 10) for r in tap(raw_query(batch))}
@@ -619,6 +639,9 @@ def manifest_problems(m: dict) -> list[str]:
             p.append(f"{fid}: size must be a positive integer")
     for cid, c in m["cases"].items():
         for pair in c.get("pairs", []):
+            mm = pair.get("mode_mismatch", [])
+            if not isinstance(mm, list) or not set(mm) <= set(MODE_KEYS):
+                p.append(f"case {cid}: bad mode_mismatch {mm!r}")
             for dp in [pair["calibrated"], *pair["science"], *pair["calibrators"]]:
                 if dp not in ids:
                     p.append(f"case {cid}: {dp} is not in files")
@@ -646,20 +669,61 @@ def download(dp_id: str, dest: Path) -> tuple[str, int]:
     )
     part = dest.with_suffix(dest.suffix + ".part")
     h, n = hashlib.sha256(), 0
-    with (
-        with_retries(lambda: urllib.request.urlopen(req, timeout=600)) as r,
-        open(part, "wb") as out,
-    ):
-        total = int(r.headers.get("Content-Length") or 0)
-        for chunk in iter(lambda: r.read(1 << 20), b""):
-            out.write(chunk)
-            h.update(chunk)
-            n += len(chunk)
-    if total and n != total:
-        part.unlink()
-        raise ValidationError(f"{dp_id}: short read ({n} of {total} bytes)")
-    part.replace(dest)
+    try:
+        with (
+            with_retries(lambda: urllib.request.urlopen(req, timeout=600)) as r,
+            open(part, "wb") as out,
+        ):
+            total = int(r.headers.get("Content-Length") or 0)
+            for chunk in iter(lambda: r.read(1 << 20), b""):
+                out.write(chunk)
+                h.update(chunk)
+                n += len(chunk)
+        if total and n != total:
+            raise ValidationError(f"{dp_id}: short read ({n} of {total} bytes)")
+        part.replace(dest)
+    except BaseException:
+        part.unlink(missing_ok=True)  # an interrupted stream leaves no half file behind
+        raise
     return h.hexdigest(), n
+
+
+def header_problem(f: dict, path: Path) -> str | None:
+    """Why the file at ``path`` is not the product the manifest record ``f`` describes, or None.
+
+    The header facts recomputed from the file must equal the manifest's; this is the test that
+    ``check`` makes, and ``fetch`` makes it before it pins a file's sha256.
+    """
+    from astropy.io import fits
+
+    try:
+        facts = parse_header_facts(fits.getheader(path, 0))
+    except Exception as e:  # not FITS at all, or truncated: an error page, a short stream
+        return f"header unreadable ({e})"
+    if facts != json.loads(json.dumps(f["headers"])):
+        return "header facts differ from the manifest"
+    return None
+
+
+def _quarantine(path: Path) -> Path:
+    """Move a refused file aside as ``*.fits.mismatch`` (replacing an earlier one)."""
+    target = path.with_suffix(".fits.mismatch")
+    path.replace(target)
+    return target
+
+
+def _pin(f: dict, path: Path, sha: str, size: int) -> bool:
+    """Pin ``path``'s sha256 and size in record ``f`` if it is the right product.
+
+    A file that is not (an HTML error page, a truncated stream, a different product) is refused
+    and quarantined, and nothing is pinned. Returns whether the record changed.
+    """
+    problem = header_problem(f, path)
+    if problem:
+        print(f"  REFUSED {f['id']}: {problem}; kept as {_quarantine(path).name}", file=sys.stderr)
+        return False
+    f["sha256"], f["size"] = sha, size
+    return True
 
 
 def cmd_fetch(args) -> int:
@@ -667,37 +731,50 @@ def cmd_fetch(args) -> int:
     cache = cache_dir(args.cache)
     cache.mkdir(parents=True, exist_ok=True)
     changed, failures = False, 0
-    for f in select(manifest, args.case):
-        dest = cache / safe_name(f["id"])
-        if dest.exists():
-            sha, size = sha256_file(dest)
-            if f["sha256"] in (None, sha):
+    try:
+        for f in select(manifest, args.case):
+            dest = cache / safe_name(f["id"])
+            if dest.exists():
+                sha, size = sha256_file(dest)
+                if f["sha256"] == sha:
+                    print(f"have {f['id']}")
+                    continue
                 if f["sha256"] is None:
-                    f["sha256"], f["size"], changed = sha, size, True
-                print(f"have {f['id']}")
+                    if _pin(f, dest, sha, size):
+                        print(f"have {f['id']}")
+                        changed = True
+                        continue
+                    # refused and quarantined: fetch it afresh below, which decides the outcome
+                else:
+                    print(f"{f['id']}: cached file does not match the pinned sha256; refetching")
+                    dest.unlink()
+            if not f["public"]:
+                print(f"skip {f['id']}: not public", file=sys.stderr)
+                failures += 1
                 continue
-            print(f"{f['id']}: cached file does not match the pinned sha256; refetching")
-            dest.unlink()
-        if not f["public"]:
-            print(f"skip {f['id']}: not public", file=sys.stderr)
-            failures += 1
-            continue
-        print(f"fetch {f['id']} ({f['original_name']})")
-        try:
-            sha, size = download(f["id"], dest)
-        except (urllib.error.URLError, ValidationError, TimeoutError) as e:
-            print(f"  FAILED: {e}", file=sys.stderr)
-            failures += 1
-            continue
-        if f["sha256"] is None:
-            f["sha256"], f["size"], changed = sha, size, True
-        elif (sha, size) != (f["sha256"], f["size"]):
-            print(f"  MISMATCH: archive file differs from the pin for {f['id']}", file=sys.stderr)
-            dest.rename(dest.with_suffix(".fits.mismatch"))
-            failures += 1
-    if changed:
-        write_manifest(manifest, args.manifest)
-        print(f"pinned new sha256 sums in {args.manifest}")
+            print(f"fetch {f['id']} ({f['original_name']})")
+            try:
+                sha, size = download(f["id"], dest)
+            except (OSError, http.client.HTTPException, ValidationError) as e:
+                # URLError and TimeoutError are OSErrors; IncompleteRead is an HTTPException.
+                print(f"  FAILED: {e}", file=sys.stderr)
+                failures += 1
+                continue
+            if f["sha256"] is None:
+                if _pin(f, dest, sha, size):
+                    changed = True
+                else:
+                    failures += 1
+            elif (sha, size) != (f["sha256"], f["size"]):
+                print(
+                    f"  MISMATCH: archive file differs from the pin for {f['id']}", file=sys.stderr
+                )
+                _quarantine(dest)
+                failures += 1
+    finally:
+        if changed:  # also after an interrupt: files pinned so far keep their pins
+            write_manifest(manifest, args.manifest)
+            print(f"pinned new sha256 sums in {args.manifest}")
     return 1 if failures else 0
 
 
@@ -706,8 +783,6 @@ def cmd_fetch(args) -> int:
 
 def check_files(manifest: dict, cache: Path, case_ids=None, strict=False, log=print) -> int:
     """Verify cached files against the manifest. Offline. Returns a process exit code."""
-    from astropy.io import fits
-
     ok = missing = bad = unpinned = 0
     files = select(manifest, case_ids)
     for f in files:
@@ -723,15 +798,10 @@ def check_files(manifest: dict, cache: Path, case_ids=None, strict=False, log=pr
             bad += 1
             log(f"BAD {f['id']}: sha256 or size differs from the manifest")
             continue
-        try:
-            facts = parse_header_facts(fits.getheader(path, 0))
-        except Exception as e:  # unreadable FITS despite a matching checksum
+        problem = header_problem(f, path)
+        if problem:
             bad += 1
-            log(f"BAD {f['id']}: header unreadable ({e})")
-            continue
-        if facts != json.loads(json.dumps(f["headers"])):
-            bad += 1
-            log(f"BAD {f['id']}: header facts differ from the manifest")
+            log(f"BAD {f['id']}: {problem}")
             continue
         ok += 1
     log(f"check: {ok} ok, {missing} missing, {unpinned} unpinned, {bad} bad, of {len(files)} files")
