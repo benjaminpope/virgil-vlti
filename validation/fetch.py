@@ -40,7 +40,7 @@ DATAPORTAL_URL = "https://dataportal.eso.org/dataPortal/file"
 CACHE_ENV = "VIRGIL_VLTI_VALIDATION_CACHE"
 TAP_ENV = "VIRGIL_VLTI_VALIDATION_TAP_URL"
 DEFAULT_CACHE = "~/.cache/virgil-vlti-validation"
-USER_AGENT = "virgil-vlti-validation (+https://github.com/benjaminpope/virgil-vlti)"
+USER_AGENT = "validation-fetch/1"
 ORIGFILE_PREFIX = "ivo://eso.org/origfile?"
 CARD = 80
 

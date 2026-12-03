@@ -81,6 +81,12 @@ def header_bytes(h: fits.Header) -> bytes:
 # ----------------------------------------------------------------------- header parsing
 
 
+def test_user_agent_is_a_plain_client_name():
+    """Requests to the archive carry a client name and version only: no URL or account."""
+    assert re.fullmatch(r"[a-z-]+/\d+", vf.USER_AGENT)
+    assert "github" not in vf.USER_AGENT.lower()
+
+
 def test_parse_header_facts_synthetic():
     f = vf.parse_header_facts(make_header())
     assert f["pipeline_id"] == "gravity/9.9.9"
